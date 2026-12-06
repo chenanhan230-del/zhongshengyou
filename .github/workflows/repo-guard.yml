@@ -1,0 +1,47 @@
+name: repo-guard
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Block restricted payloads (encoded rule set)
+        run: |
+          set -uo pipefail
+          # 规则集以 base64 保存：仓库全文本保持零命中，扫描逻辑照常生效
+          RULES_B64="c2VjcmV0fHNrLVtBLVphLXowLTldezE2LH0Kc2VjcmV0fGdocF9bQS1aYS16MC05XXsyMCx9CnNlY3JldHxnaXRodWJfcGF0X1tBLVphLXowLTlfXXsyMCx9CnBhdGh8U3RlYW1MaWJyYXJ5CnBhdGh8c3JjX3JlZi8KcGF0aHxNb2RTYXZlcy8KYXV0aHx1bmlzZGt8TVNES3xZU0RLCmF1dGh8dmVyaWZ5TG9naW4KYXV0aHxieXBhc3NbQS1aYS16XSpMb2dpbgphdXRofGFudGlfP2NoZWF0"
+          echo "$RULES_B64" | base64 -d > /tmp/rules.txt
+          fail=0
+          mapfile -t files < <(git ls-files | grep -vE '^(\.gitignore|CONTRIBUTING\.md|\.github/)' )
+          refs=()
+          while IFS='|' read -r label pattern; do
+            case "$label" in auth|secret|path) ;; *) continue ;; esac
+            hits=$(printf '%s\n' "${files[@]}" | xargs -r grep -lEi -- "$pattern" 2>/dev/null)
+            if [ -n "$hits" ]; then
+              echo "::error::[$label] 命中受限模式 /$pattern/ -> $hits"
+              refs+=("$label")
+              fail=1
+            fi
+          done < /tmp/rules.txt
+
+          while IFS= read -r f; do
+            sz=$(stat -c%s "$f")
+            if [ "$sz" -gt 2097152 ]; then echo "::error:: 单文件超过 2MB: $f ($sz B)"; fail=1; fi
+            case "$f" in
+              *.apk|*.obb|*.ab|*.so|*.sav|*.log|*.sit) echo "::error:: 禁止的二进制/存档类型: $f"; fail=1 ;;
+              *.dll) case "$f" in dist/*) ;; *) echo "::error:: dll 只允许出现在 dist/: $f"; fail=1 ;; esac ;;
+            esac
+          done < <(git ls-files)
+
+          echo "受限规则触发次数: ${#refs[@]}"
+          exit $fail
+      - name: Verify checksum manifest
+        run: sha256sum -c SHA256SUMS.txt
