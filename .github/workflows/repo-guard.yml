@@ -3,7 +3,7 @@ name: repo-guard
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ["**"]
 
 permissions:
   contents: read
