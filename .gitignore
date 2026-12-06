@@ -1,0 +1,51 @@
+# ---- 发布白名单：本仓库只允许纯原创源码与一个编译产物 ----
+
+# 二进制：仅允许 dist/ZhongShengMod.dll，其余一律忽略
+*.exe
+*.so
+*.apk
+*.apk.*
+*.obb
+*.ab
+*.bin
+*.raw
+*.zip
+*.dll
+!dist/ZhongShengMod.dll
+
+# 游戏本体 / 反编译产物 / 私有副本
+Assembly-CSharp*.dll
+src_*/
+backups/
+ModSaves/
+tmp/
+plans/
+apk/
+apk_libunity*
+build/
+out/
+
+# 存档与日志
+*.sav
+*.sav.*
+*.log
+save/
+*save*.*
+
+# 密钥与本地配置
+ai_config.json
+*config*.json
+*.env
+.env*
+secrets*
+!package.json
+
+# 临时文件
+*.tmp
+*.bak
+*.orig
+*.rej
+*~
+Thumbs.db
+desktop.ini
+.DS_Store
