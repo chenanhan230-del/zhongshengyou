@@ -1,0 +1,9 @@
+# 默认所有者：所有路径的改动都需要维护者 review
+*                       @chenanhan230-del
+
+# 发布物与校验清单：改动必须由维护者本人确认
+/dist/                  @chenanhan230-del
+/SHA256SUMS.txt         @chenanhan230-del
+/scripts/               @chenanhan230-del
+/.github/workflows/     @chenanhan230-del
+/LICENSE                @chenanhan230-del
