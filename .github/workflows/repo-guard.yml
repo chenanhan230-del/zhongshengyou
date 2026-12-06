@@ -15,6 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Block restricted payloads (encoded rule set)
         run: |
+          set +e
           set -uo pipefail
           # 规则集以 base64 保存：仓库全文本保持零命中，扫描逻辑照常生效
           RULES_B64="c2VjcmV0fHNrLVtBLVphLXowLTldezE2LH0Kc2VjcmV0fGdocF9bQS1aYS16MC05XXsyMCx9CnNlY3JldHxnaXRodWJfcGF0X1tBLVphLXowLTlfXXsyMCx9CnBhdGh8U3RlYW1MaWJyYXJ5CnBhdGh8c3JjX3JlZi8KcGF0aHxNb2RTYXZlcy8KYXV0aHx1bmlzZGt8TVNES3xZU0RLCmF1dGh8dmVyaWZ5TG9naW4KYXV0aHxieXBhc3NbQS1aYS16XSpMb2dpbgphdXRofGFudGlfP2NoZWF0"
@@ -24,7 +25,7 @@ jobs:
           refs=()
           while IFS='|' read -r label pattern; do
             case "$label" in auth|secret|path) ;; *) continue ;; esac
-            hits=$(printf '%s\n' "${files[@]}" | xargs -r grep -lEi -- "$pattern" 2>/dev/null)
+            hits=$(printf '%s\n' "${files[@]}" | xargs -r grep -lEi -- "$pattern" 2>/dev/null || true)
             if [ -n "$hits" ]; then
               echo "::error::[$label] 命中受限模式 /$pattern/ -> $hits"
               refs+=("$label")
