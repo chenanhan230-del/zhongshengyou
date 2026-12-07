@@ -14,12 +14,13 @@ using System.Threading.Tasks;
 using LitJson;
 using UnityEngine;
 using UnityEngine.EventSystems;
+using UnityEngine.UI;
 
 namespace ZhongShengMod
 {
     public static class Loader
     {
-        public const string Version = "v0.1.1-alpha";
+        public const string Version = "v0.1.2-alpha";
         private static ModHost _host;
         internal static global::Npc ActiveCompanion;
 
@@ -170,6 +171,7 @@ namespace ZhongShengMod
             _cloudTexture = BuildCloudTexture(ComicPaper, Color.black);
             _highlightCloud = BuildCloudTexture(ComicGinger, new Color(0.30f, 0.20f, 0.06f));
             _wideCloud = BuildCloudTexture(ComicPaper, Color.black, wide: true);
+            BuildComicArtwork();
             Debug.Log("[ZSM] [对话] 头顶云朵已就绪");
             Debug.Log("[ZSM] Start targetFrameRate=" + Application.targetFrameRate +
                 " vSyncCount=" + QualitySettings.vSyncCount + " · NPC 生态聊天 " + (NpcSocial.Enabled ? "开" : "关") + " · 自动赠礼 关");
@@ -399,9 +401,11 @@ namespace ZhongShengMod
             _companions.UpdateThinker();
         }
 
-        private static Rect GmButtonRect()
+        private Rect GmButtonRect()
         {
-            return new Rect(14f, Screen.height * 0.42f, 176f, 104f);
+            float y = Screen.height * .42f;
+            if (_dialogue != null) y = Mathf.Max(y, _profileCard.yMax + 14f * SocialUnit);
+            return new Rect(14f, y, 176f, 104f);
         }
 
         private static Rect PanelRect()
@@ -508,7 +512,7 @@ namespace ZhongShengMod
 
                 bool cloudRelease = gesture.Cloud.HasValue && gesture.Cloud.Value.Hit.Contains(point);
                 bool shortTap = (point - gesture.Origin).sqrMagnitude <= 32f * 32f;
-                if ((_dialogue != null || _aiSettingsOpen) && gesture.CanTap && (shortTap || cloudRelease) &&
+                if ((_dialogue != null || _aiSettingsOpen || _phoneOpen || _phoneUnlocked) && gesture.CanTap && (shortTap || cloudRelease) &&
                     touch.phase != TouchPhase.Ended && touch.phase != TouchPhase.Canceled)
                 {
                     _comicHeld = true;
@@ -704,12 +708,12 @@ namespace ZhongShengMod
             if (Btn(gm, "GM"))
             {
                 CloseDialogue();
-                _phoneOpen = false;
+                ClosePhone();
                 _aiSettingsOpen = false;
                 _open = !_open;
                 Say(_open ? "打开面板" : "关闭面板");
             }
-            if (Event.current.type == EventType.Repaint && _vanishingClouds.Count != 0) DrawVanishingClouds();
+            if (!_phoneOpen && Event.current.type == EventType.Repaint && _vanishingClouds.Count != 0) DrawVanishingClouds();
             if (_aiSettingsOpen) DrawAiSettings();
             else if (_dialogue != null) DrawDialogue(_dialogue);
             else if (_open) DrawPanel();
@@ -742,12 +746,16 @@ namespace ZhongShengMod
         }
 
 
-        private enum PhonePage { Contacts, Messages, Contact, Destinations, ReadMessage }
+        private enum PhonePage { Contacts, Messages, Contact, Destinations, PublicPlaces, ReadMessage }
         private readonly PhoneSocial _phone = new PhoneSocial();
         private static readonly FieldInfo NativeActionMenus = typeof(global::GameUI_BaseAction_Main)
             .GetField("s_currentUISet", BindingFlags.Static | BindingFlags.NonPublic);
         private readonly Vector3[] _computerCorners = new Vector3[4];
+        private readonly Dictionary<CanvasGroup, float> _mutedPhoneBubbles = new Dictionary<CanvasGroup, float>();
+        private readonly HashSet<global::Thinker> _mutedThinkers = new HashSet<global::Thinker>();
         private global::GameUI_BaseAction_Main _computerMenu;
+        private RectTransform _computerInviteCell;
+        private Canvas _computerCanvas;
         private bool _phoneOpen, _phoneUnlocked, _forcePhoneUnlock;
         private float _nextPhoneSample;
         private int _phonePageIndex;
@@ -756,6 +764,7 @@ namespace ZhongShengMod
         private PhoneSocial.Message _phoneMessage;
         private string _phoneStatus;
         private const int PhonePageSize = 5;
+        private const float HandsetDockWidth = 132f, HandsetDockHeight = 106f;
 
         private void TickPhone()
         {
@@ -764,21 +773,23 @@ namespace ZhongShengMod
             if (player != _phone.Owner)
             {
                 _phone.Reset(player);
-                _phoneOpen = _phoneUnlocked = false;
-                _computerMenu = null;
+                ClosePhone();
+                _phoneUnlocked = false;
+                SetComputerMenu(null);
                 _nextPhoneSample = 0f;
             }
             if (player == null || _saves.Busy || _saves.ExitNotice != null)
             {
-                _phoneOpen = _phoneUnlocked = false;
-                _computerMenu = null;
+                ClosePhone();
+                _phoneUnlocked = false;
+                SetComputerMenu(null);
                 return;
             }
             float now = Time.unscaledTime;
             if (now < _nextPhoneSample) return;
             _nextPhoneSample = now + .35f;
             _phoneUnlocked = _forcePhoneUnlock || PhoneSocial.CanUse(player);
-            _computerMenu = null;
+            global::GameUI_BaseAction_Main computer = null;
             if (NativeActionMenus != null && !_open && !_phoneOpen && _dialogue == null &&
                 !_aiSettingsOpen && _aiDiagnostic == null)
             {
@@ -791,10 +802,19 @@ namespace ZhongShengMod
                         global::Goods goods = menu._goods.obj;
                         if (goods == null || goods.locatedScene != player.locatedScene ||
                             !SocialIdentity.Matches(goods.uName.str, "电脑", "计算机", "computer")) continue;
-                        _computerMenu = menu;
+                        computer = menu;
                         break;
                     }
                 }
+            }
+            SetComputerMenu(computer);
+            if (_phoneOpen)
+            {
+                SuppressPhoneBubbles();
+                if (_phonePage == PhonePage.Contacts)
+                    for (int i = _phonePageIndex * PhonePageSize; i < Math.Min(_phone.Contacts.Count, (_phonePageIndex + 1) * PhonePageSize); i++)
+                        _phone.Contacts[i].RefreshAvailability();
+                return;
             }
             if (_phoneUnlocked && _teleportTarget == null && !_phoneOpen && !_open && _dialogue == null &&
                 !_aiSettingsOpen && _aiDiagnostic == null && _inputCommit == null)
@@ -809,43 +829,79 @@ namespace ZhongShengMod
         private static Rect HandsetButtonRect()
         {
             float u = PhoneUnit();
-            return new Rect(Screen.width - 502f * u, Screen.height - 110f * u, 74f * u, 88f * u);
+            return new Rect(Screen.width - 509f * u, Screen.height - 106f * u, 77f * u, 96f * u);
+        }
+
+        private static Rect HandsetDockRect()
+        {
+            float u = PhoneUnit();
+            return new Rect(HandsetButtonRect().center.x - HandsetDockWidth * u * .5f, Screen.height - HandsetDockHeight * u,
+                HandsetDockWidth * u, HandsetDockHeight * u);
+        }
+
+        private static bool HandsetContains(Vector2 point)
+        {
+            Rect dock = HandsetDockRect();
+            if (!dock.Contains(point)) return false;
+            return HandsetButtonRect().Contains(point) || HandsetDockEdge((point - dock.position) / dock.width) <= 0f;
         }
 
         private static Rect PhonePanelRect()
         {
             float u = PhoneUnit();
-            float width = Mathf.Min(Screen.width - 32f, 840f * u), height = Mathf.Min(Screen.height - 36f, 768f * u);
-            return new Rect(Mathf.Max(16f, Screen.width - width - 50f * u),
-                Mathf.Max(16f, Screen.height - height - 140f * u), width, height);
+            float height = Mathf.Min(Screen.height * .76f, 840f * u);
+            float width = Mathf.Min(Screen.width - 32f, height * .575f);
+            return new Rect(Mathf.Max(16f, Screen.width - width - 65f * u),
+                Mathf.Max(16f, Screen.height - height - 130f * u), width, height);
+        }
+
+        private void SetComputerMenu(global::GameUI_BaseAction_Main menu)
+        {
+            if (_computerMenu != menu || menu == null)
+            {
+                if (_computerInviteCell != null)
+                {
+                    _computerInviteCell.gameObject.SetActive(false);
+                    Destroy(_computerInviteCell.gameObject);
+                }
+                _computerInviteCell = null;
+                _computerCanvas = null;
+                _computerMenu = menu;
+            }
+            if (menu == null || _computerInviteCell != null || menu.content == null || menu.btn == null) return;
+
+            // The installed menu lays out this cell alongside the stock actions, including after pagination.
+            GameObject cell = Instantiate(menu.btn, menu.content.transform, false);
+            cell.name = "ZhongShengInviteCell";
+            Text label = cell.GetComponentInChildren<Text>(true);
+            if (label != null) label.text = "发消息\n邀约";
+            foreach (Graphic graphic in cell.GetComponentsInChildren<Graphic>(true))
+                graphic.raycastTarget = false;
+            _computerInviteCell = cell.GetComponent<RectTransform>();
+            _computerCanvas = cell.GetComponentInParent<Canvas>();
         }
 
         private bool TryComputerEntryRect(out Rect rect)
         {
             rect = default(Rect);
-            if (_computerMenu == null || !_computerMenu.isActiveAndEnabled || _computerMenu.rectTransform == null) return false;
-            RectTransform transform = _computerMenu.rectTransform;
-            transform.GetWorldCorners(_computerCorners);
-            Canvas canvas = transform.GetComponentInParent<Canvas>();
+            if (_computerMenu == null || !_computerMenu.isActiveAndEnabled || _computerInviteCell == null ||
+                !_computerInviteCell.gameObject.activeInHierarchy) return false;
+            _computerInviteCell.GetWorldCorners(_computerCorners);
+            Canvas canvas = _computerCanvas;
             Camera camera = canvas != null && canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null :
                 canvas != null && canvas.worldCamera != null ? canvas.worldCamera : Camera.main;
             Vector2 lower = GuiPoint(RectTransformUtility.WorldToScreenPoint(camera, _computerCorners[0]));
             Vector2 upper = GuiPoint(RectTransformUtility.WorldToScreenPoint(camera, _computerCorners[1]));
             Vector2 right = GuiPoint(RectTransformUtility.WorldToScreenPoint(camera, _computerCorners[2]));
-            if (Mathf.Max(lower.x, right.x) < 0f || Mathf.Min(lower.x, right.x) > Screen.width ||
-                lower.y < 0f || upper.y > Screen.height) return false;
-            float u = PhoneUnit(), width = 208f * u, height = 58f * u;
-            float y = lower.y + 8f * u;
-            if (y + height > Screen.height * .85f) y = upper.y - height - 8f * u;
-            rect = new Rect(Mathf.Clamp(Mathf.Min(lower.x, right.x), 10f, Screen.width - width - 10f),
-                Mathf.Clamp(y, 10f, Screen.height - height - 10f), width, height);
-            return true;
+            rect = Rect.MinMaxRect(Mathf.Min(lower.x, right.x), Mathf.Min(upper.y, lower.y),
+                Mathf.Max(lower.x, right.x), Mathf.Max(upper.y, lower.y));
+            return rect.width > 4f && rect.height > 4f && rect.Overlaps(new Rect(0f, 0f, Screen.width, Screen.height));
         }
 
         private bool PhoneEntriesContain(Vector2 point)
         {
             Rect hit;
-            return (_phoneUnlocked && HandsetButtonRect().Contains(point)) ||
+            return (_phoneUnlocked && HandsetContains(point)) ||
                 (TryComputerEntryRect(out hit) && hit.Contains(point)) ||
                 (TryProactiveOfferRect(out hit) && hit.Contains(point));
         }
@@ -855,8 +911,9 @@ namespace ZhongShengMod
             if (_phone.Owner == null || _saves.Busy || _saves.ExitNotice != null || _teleportTarget != null ||
                 _inputCommit != null || (!fromComputer && !_phoneUnlocked)) return false;
             if (fromComputer && _computerMenu != null) _computerMenu.Close();
-            _computerMenu = null;
+            SetComputerMenu(null);
             _phoneOpen = true;
+            SuppressPhoneBubbles();
             _phoneStatus = null;
             _phonePage = PhonePage.Contacts;
             _phonePageIndex = 0;
@@ -864,8 +921,46 @@ namespace ZhongShengMod
             _phoneMessage = null;
             NpcSocial.ConsumeOffer();
             _phone.RefreshContacts();
-            _phone.RefreshMeetingPlace();
+            _phone.RefreshMeetingPlaces();
             return true;
+        }
+
+        private void SuppressPhoneBubbles()
+        {
+            global::GameTempUIManager frame = global::GameUIManager.chatBubbleFrame;
+            if (frame != null) MutePhoneBubble(frame.gameObject);
+            global::Player player = _phone.Owner;
+            if (player == null) return;
+            MuteThinker(player.thinker);
+            if (player.locatedScene != null)
+                foreach (global::Npc npc in player.locatedScene.currentNpcSet)
+                    if (npc != null && npc.isActiveAndEnabled) MuteThinker(npc.thinker);
+        }
+
+        private void MuteThinker(global::Thinker thinker)
+        {
+            if (thinker == null || !_mutedThinkers.Add(thinker)) return;
+            MutePhoneBubble(thinker.bkgBox);
+            MutePhoneBubble(thinker.thinkBox);
+            MutePhoneBubble(thinker.targetThinkBox);
+        }
+
+        private void MutePhoneBubble(GameObject root)
+        {
+            if (root == null) return;
+            CanvasGroup group = root.GetComponent<CanvasGroup>();
+            if (group == null) group = root.AddComponent<CanvasGroup>();
+            if (!_mutedPhoneBubbles.ContainsKey(group)) _mutedPhoneBubbles.Add(group, group.alpha);
+            group.alpha = 0f;
+        }
+
+        private void ClosePhone()
+        {
+            _phoneOpen = false;
+            foreach (KeyValuePair<CanvasGroup, float> bubble in _mutedPhoneBubbles)
+                if (bubble.Key != null) bubble.Key.alpha = bubble.Value;
+            _mutedPhoneBubbles.Clear();
+            _mutedThinkers.Clear();
         }
 
         private void DrawPhoneEntries()
@@ -874,25 +969,16 @@ namespace ZhongShengMod
             bool hasComputer = TryComputerEntryRect(out computer);
             if (!_phoneUnlocked && !hasComputer) return;
             EnsureComicStyles();
-            if (hasComputer && ComicButton(computer, "发消息邀约")) OpenPhone(true);
+            if (hasComputer && Clicked(computer)) OpenPhone(true);
             if (!_phoneUnlocked) return;
             Rect rect = HandsetButtonRect();
-            if (Event.current.type == EventType.Repaint)
-            {
-                ComicCard(rect, ComicPaper, true);
-                ComicCard(new Rect(rect.x + rect.width * .16f, rect.y + rect.height * .11f,
-                    rect.width * .68f, rect.height * .63f), Color.white);
-                DrawInk(new Rect(rect.center.x - rect.width * .14f, rect.y + rect.height * .83f,
-                    rect.width * .28f, rect.height * .045f), Color.black);
-                if (_phone.HasUnread)
-                {
-                    float dot = rect.width * .24f;
-                    Rect mark = new Rect(rect.xMax - dot * .75f, rect.y - dot * .28f, dot, dot);
-                    DrawInk(mark, new Color(.75f, .13f, .13f));
-                    DrawInk(new Rect(mark.x + dot * .2f, mark.y - dot * .14f, dot * .6f, dot * 1.28f), new Color(.75f, .13f, .13f));
-                }
-            }
-            if (Clicked(rect)) OpenPhone(false);
+            Rect dock = HandsetDockRect();
+            DrawComicTexture(dock, _handsetDockArt);
+            DrawComicTexture(rect, _handsetArt);
+            if (_phone.HasUnread)
+                DrawInkDot(new Rect(rect.xMax - rect.width * .31f, rect.y + rect.width * .02f,
+                    rect.width * .29f, rect.width * .29f), UnreadInk);
+            if (HandsetContains(_tapStart) && HandsetContains(_tapPos) && Clicked(dock)) OpenPhone(false);
         }
 
         private static void DrawInk(Rect rect, Color ink)
@@ -936,23 +1022,23 @@ namespace ZhongShengMod
             if (_tapValid && !WithShadow(panel).Contains(_tapPos) && !_consumed)
             {
                 _consumed = true;
-                _phoneOpen = false;
+                ClosePhone();
                 return;
             }
-            ComicCard(panel, ComicPaper, true);
-            float u = PhoneUnit(), gap = 10f * u, pad = 18f * u, line = 55f * u;
-            float x = panel.x + pad, right = panel.xMax - pad, width = right - x, y = panel.y + pad;
-            Rect title = new Rect(x, y, width - 126f * u, line);
-            ComicCard(title, ComicGinger);
-            GUI.Label(title, "手机", _comicTitle);
-            if (ComicButton(new Rect(right - 116f * u, y, 116f * u, line), "关闭"))
+            DrawComicTexture(panel, _phoneArt, shadow: true);
+            float u = Mathf.Min(PhoneUnit(), panel.width / 460f);
+            float gap = 8f * u, line = 49f * u;
+            float x = panel.x + .082f * panel.width, right = panel.xMax - .082f * panel.width;
+            float width = right - x, y = panel.y + .111f * panel.height;
+            float bottom = panel.y + .875f * panel.height;
+            float close = 49f * u;
+            if (ComicButton(new Rect(right - close, y, close, line), "×"))
             {
-                _phoneOpen = false;
+                ClosePhone();
                 return;
             }
 
-            y += line + gap;
-            float tab = (width - gap) * .5f;
+            float tab = (width - close - 2f * gap) * .5f;
             bool inMessages = _phonePage == PhonePage.Messages || _phonePage == PhonePage.ReadMessage;
             if (ComicButton(new Rect(x, y, tab, line), "联系人", selected: !inMessages))
             {
@@ -961,10 +1047,18 @@ namespace ZhongShengMod
             }
             if (ComicButton(new Rect(x + tab + gap, y, tab, line), _phone.HasUnread ? "消息 ●" : "消息", selected: inMessages))
                 ShowPhonePage(PhonePage.Messages);
+            float home = 51f * u;
+            if (Clicked(new Rect(panel.center.x - home * .5f, panel.y + .951f * panel.height - home * .5f, home, home)))
+            {
+                if (_phonePage == PhonePage.Contacts) ClosePhone();
+                else ShowPhonePage(PhonePage.Contacts);
+                return;
+            }
 
-            y += line + gap;
+            y += line + 11f * u;
             if (_phonePage == PhonePage.Contacts || _phonePage == PhonePage.Messages)
-                DrawPhoneList(x, y, width, panel.yMax - y - pad, u, _phonePage == PhonePage.Messages);
+                DrawPhoneList(x, y, width, bottom - y, u, _phonePage == PhonePage.Messages);
+            else if (_phonePage == PhonePage.PublicPlaces) DrawPhonePlaces(x, y, width, bottom, u);
             else if (_phonePage == PhonePage.ReadMessage) DrawPhoneMessage(x, y, width, u);
             else DrawPhoneContact(x, y, width, u);
         }
@@ -984,7 +1078,7 @@ namespace ZhongShengMod
                 GUI.Label(new Rect(x + 10f * u, y, width, 60f * u), messages ? "还没有消息" : "还没有认识的联系人", _comicAnswer);
                 return;
             }
-            float gap = 8f * u, foot = 52f * u, row = (height - foot - (PhonePageSize + 1) * gap) / PhonePageSize;
+            float gap = 7f * u, foot = 42f * u, row = (height - foot - PhonePageSize * gap) / PhonePageSize;
             int pages = (count + PhonePageSize - 1) / PhonePageSize;
             _phonePageIndex = Mathf.Clamp(_phonePageIndex, 0, pages - 1);
             int first = _phonePageIndex * PhonePageSize;
@@ -1002,17 +1096,38 @@ namespace ZhongShengMod
                         return;
                     }
                 }
-                else if (ComicButton(cell, _phone.Contacts[i].Display, answer: true))
-                {
-                    _phoneContact = _phone.Contacts[i];
-                    ShowPhonePage(PhonePage.Contact);
-                    return;
-                }
+                else if (DrawPhoneContactRow(cell, _phone.Contacts[i], u)) return;
             }
             if (pages <= 1) return;
             float bottom = y + height - foot;
-            if (ComicButton(new Rect(x, bottom, 132f * u, foot), "上一页", _phonePageIndex > 0)) _phonePageIndex--;
-            if (ComicButton(new Rect(x + width - 132f * u, bottom, 132f * u, foot), "下一页", _phonePageIndex + 1 < pages)) _phonePageIndex++;
+            if (ComicButton(new Rect(x, bottom, 105f * u, foot), "上一页", _phonePageIndex > 0)) _phonePageIndex--;
+            if (ComicButton(new Rect(x + width - 105f * u, bottom, 105f * u, foot), "下一页", _phonePageIndex + 1 < pages)) _phonePageIndex++;
+        }
+
+        private bool DrawPhoneContactRow(Rect row, PhoneSocial.Contact contact, float u)
+        {
+            float pad = 9f * u, avatar = Mathf.Min(62f * u, row.height - pad * 2f);
+            float inviteWidth = 94f * u;
+            Rect invite = new Rect(row.xMax - inviteWidth - pad, row.center.y - 29f * u, inviteWidth, 46f * u);
+            bool inviting = contact.Npc != null && Clicked(invite);
+            bool selected = inviting || Clicked(row);
+            ComicCard(row, selected ? ComicPressed : PaperLight);
+            Rect portrait = new Rect(row.x + pad, row.center.y - avatar * .5f, avatar, avatar);
+            DrawComicTexture(portrait, _contactAvatars[contact.Avatar]);
+            float x = portrait.xMax + pad, width = invite.xMin - x - pad * .5f;
+            GUI.Label(new Rect(x, row.y + 5f * u, width, row.height * .35f), contact.Name, _phoneName);
+            GUI.Label(new Rect(x, row.y + row.height * .37f, width, row.height * .28f), contact.Relation, _phoneMeta);
+            GUI.Label(new Rect(x, row.y + row.height * .64f, width, row.height * .29f), contact.Location, _phoneMeta);
+            bool pressed = _comicHeld && invite.Contains(_comicHeldOrigin) && invite.Contains(_comicHeldPoint);
+            DrawCloud(invite, new CloudControl { Label = "邀约", FontScale = .85f, Highlight = true }, 1f, pressed);
+            float statusY = invite.yMax + 1f * u;
+            DrawInkDot(new Rect(invite.x + 9f * u, statusY + 5f * u, 12f * u, 12f * u), contact.Available ? OnlineInk : BusyInk);
+            GUI.Label(new Rect(invite.x + 26f * u, statusY, invite.width - 26f * u, 22f * u),
+                contact.Available ? "在线" : "忙碌", _phoneMeta);
+            if (!selected) return false;
+            _phoneContact = contact;
+            ShowPhonePage(inviting ? PhonePage.Destinations : PhonePage.Contact);
+            return true;
         }
 
         private void DrawPhoneContact(float x, float y, float width, float u)
@@ -1034,13 +1149,43 @@ namespace ZhongShengMod
             {
                 global::Player player = _phone.Owner;
                 bool here = contact.Npc != null && contact.Npc._currentScene != player.locatedScene;
-                if (ComicButton(new Rect(x, y, half, height), "来我这里", here, selected: true)) SendPhoneInvitation(contact.Npc, false, null);
-                if (ComicButton(new Rect(x + width - half, y, half, height), _phone.MeetingButton, _phone.MeetingPlace != null))
-                    SendPhoneInvitation(contact.Npc, true, null);
+                if (ComicButton(new Rect(x, y, half, height), "来我这里", here, selected: true))
+                    SendPhoneInvitation(contact.Npc, null, null);
+                if (ComicButton(new Rect(x + width - half, y, half, height), "选公共地点", _phone.MeetingPlaces.Count != 0))
+                {
+                    _phone.RefreshMeetingPlaces();
+                    ShowPhonePage(PhonePage.PublicPlaces);
+                }
                 y += height + 10f * u;
             }
             if (!string.IsNullOrEmpty(_phoneStatus))
                 GUI.Label(new Rect(x, y, width, 94f * u), _phoneStatus, _comicAnswer);
+        }
+
+        private void DrawPhonePlaces(float x, float y, float width, float bottom, float u)
+        {
+            const int pageSize = 5;
+            int count = _phone.MeetingPlaces.Count;
+            int pages = Mathf.Max(1, (count + pageSize - 1) / pageSize);
+            _phonePageIndex = Mathf.Clamp(_phonePageIndex, 0, pages - 1);
+            int first = _phonePageIndex * pageSize;
+            GUI.Label(new Rect(x + 6f * u, y, width - 6f * u, 40f * u), "选择见面地点", _phoneName);
+            y += 44f * u;
+            if (count == 0)
+                GUI.Label(new Rect(x, y, width, 50f * u), "还没有可约的公共地点。", _comicAnswer);
+            for (int i = first; i < Math.Min(first + pageSize, count); i++)
+            {
+                PhoneSocial.Place place = _phone.MeetingPlaces[i];
+                if (ComicButton(new Rect(x, y, width, 56f * u), place.Name, answer: true))
+                    SendPhoneInvitation(_phoneContact == null ? null : _phoneContact.Npc, place.Scene, null);
+                y += 64f * u;
+            }
+            if (!string.IsNullOrEmpty(_phoneStatus))
+                GUI.Label(new Rect(x, y, width, 76f * u), _phoneStatus, _comicAnswer);
+            float button = (width - 14f * u) / 3f, bottomY = bottom - 42f * u;
+            if (ComicButton(new Rect(x, bottomY, button, 42f * u), "上一页", _phonePageIndex > 0)) _phonePageIndex--;
+            if (ComicButton(new Rect(x + button + 7f * u, bottomY, button, 42f * u), "返回")) ShowPhonePage(PhonePage.Destinations);
+            if (ComicButton(new Rect(x + width - button, bottomY, button, 42f * u), "下一页", _phonePageIndex + 1 < pages)) _phonePageIndex++;
         }
 
         private void DrawPhoneMessage(float x, float y, float width, float u)
@@ -1055,11 +1200,11 @@ namespace ZhongShengMod
             {
                 float widthEach = (width - 12f * u) * .5f, height = 65f * u;
                 if (ComicButton(new Rect(x, y, widthEach, height), "同意赴约", selected: true))
-                    SendPhoneInvitation(message.Npc, true, message);
+                    SendPhoneInvitation(message.Npc, message.Meeting.Scene, message);
                 if (ComicButton(new Rect(x + width - widthEach, y, widthEach, height), "下次再说"))
                 {
                     message.Resolved = true;
-                    _phoneStatus = "已回覆，下次有空再约。";
+                    _phoneStatus = "已回复，下次有空再约。";
                 }
                 y += height + 10f * u;
             }
@@ -1067,7 +1212,7 @@ namespace ZhongShengMod
                 GUI.Label(new Rect(x, y, width, 94f * u), _phoneStatus, _comicAnswer);
         }
 
-        private void SendPhoneInvitation(global::Npc npc, bool park, PhoneSocial.Message incoming)
+        private void SendPhoneInvitation(global::Npc npc, global::GameScene meeting, PhoneSocial.Message incoming)
         {
             if (_teleportTarget != null || _saves.Busy || _saves.ExitNotice != null)
             {
@@ -1077,12 +1222,12 @@ namespace ZhongShengMod
             SocialInvitation invitation;
             string reply;
             bool accepted = _companions.TryInviteRemote(_phone.Owner, npc, global::GameWorld.SceneManager,
-                park, CompanionNotice, out invitation, out reply);
+                meeting, CompanionNotice, out invitation, out reply);
             _phoneStatus = reply;
             if (incoming != null) incoming.Resolved = true;
             _phone.RecordReply(npc, reply);
             if (!accepted) return;
-            _phoneOpen = false;
+            ClosePhone();
             CompanionNotice(reply);
             LaunchInvitation(invitation, reply);
         }
@@ -1145,7 +1290,7 @@ namespace ZhongShengMod
             internal string Card, FavorLine, Likes, Dislikes, Status, LastPlayerLine, Error;
             internal string Draft = "", DraftLabel = "|";
             internal bool DraftCaret;
-            internal bool Free, Greeted, CanReroll, CompanionMenu;
+            internal bool Free, Greeted, CanReroll;
             internal GameObject HiddenActionFrame;
             internal int AvailableDestinations;
             internal float ResultAt, ReplyHintUntil;
@@ -1176,17 +1321,17 @@ namespace ZhongShengMod
                 DialogueActor npc = Context.Npc;
                 Card = npc.Age + " 岁　" + (npc.Male ? "男" : "女") + "　" + Context.Social.Label;
                 FavorLine = Context.Relationship + "　好感 " + Context.Favor.ToString("0.000");
-                Likes = PreferenceLine(Context.Skills, 1, "喜欢");
-                Dislikes = PreferenceLine(Context.Skills, -1, "不喜欢");
+                Likes = PreferenceLine(Context.Skills, 1);
+                Dislikes = PreferenceLine(Context.Skills, -1);
             }
 
-            private static string PreferenceLine(IList<DialogueSkill> skills, int attitude, string label)
+            private static string PreferenceLine(IList<DialogueSkill> skills, int attitude)
             {
                 var names = new List<string>();
                 foreach (DialogueSkill skill in skills)
                     if (skill.Known && skill.Attitude == attitude) names.Add(skill.Title);
                 names.Sort(StringComparer.CurrentCulture);
-                return label + "　" + (names.Count == 0 ? "尚未解锁" : string.Join("、", names.ToArray()));
+                return names.Count == 0 ? "尚未解锁" : string.Join("、", names.ToArray());
             }
 
             internal void SelectGroup(DialogueGroup group)
@@ -1396,7 +1541,8 @@ namespace ZhongShengMod
             CloseDialogue();
             _companions.Reset();
             NpcSocial.Reset();
-            _phoneOpen = false;
+            ClosePhone();
+            SetComputerMenu(null);
             _phone.Reset(null);
         }
 
@@ -1406,6 +1552,13 @@ namespace ZhongShengMod
             if (_highlightCloud != null) Destroy(_highlightCloud);
             if (_wideCloud != null) Destroy(_wideCloud);
             if (_comicFrameTexture != null) Destroy(_comicFrameTexture);
+            if (_profileArt != null) Destroy(_profileArt);
+            if (_handsetArt != null) Destroy(_handsetArt);
+            if (_handsetDockArt != null) Destroy(_handsetDockArt);
+            if (_phoneArt != null) Destroy(_phoneArt);
+            if (_inkDotArt != null) Destroy(_inkDotArt);
+            if (_contactAvatars != null)
+                foreach (Texture2D portrait in _contactAvatars) Destroy(portrait);
         }
 
         void OnApplicationPause(bool paused)
@@ -1413,7 +1566,7 @@ namespace ZhongShengMod
             if (paused)
             {
                 CloseDialogue();
-                _phoneOpen = false;
+                ClosePhone();
             }
         }
 
@@ -1806,16 +1959,24 @@ namespace ZhongShengMod
         private static readonly Color ComicGinger = new Color(0.95f, 0.78f, 0.18f, 1f);
         private static readonly Color ComicPressed = new Color(0.93f, 0.91f, 0.86f);
         private static readonly Color ComicDisabled = new Color(0.925f, 0.92f, 0.90f);
+        private static readonly Color PaperLight = new Color(.991f, .981f, .950f);
+        private static readonly Color PaperEdge = new Color(.879f, .844f, .755f);
+        private static readonly Color CaseLight = new Color(.965f, .938f, .859f);
+        private static readonly Color OnlineInk = new Color(.46f, .66f, .40f);
+        private static readonly Color BusyInk = new Color(.79f, .60f, .35f);
+        private static readonly Color UnreadInk = new Color(.85f, .20f, .20f);
         private static readonly RectOffset ComicButtonPadding = new RectOffset(18, 18, 4, 4);
-        private Texture2D _comicFrameTexture;
+        private Texture2D _comicFrameTexture, _profileArt, _handsetArt, _handsetDockArt, _phoneArt, _inkDotArt;
+        private Texture2D[] _contactAvatars;
         private GUIStyle _comicFrame, _comicTitle, _comicSmall, _comicCentered, _comicAnswer;
+        private GUIStyle _phoneName, _phoneMeta, _profilePreference;
         private bool _comicHeld;
         private Vector2 _comicHeldOrigin, _comicHeldPoint;
 
         private enum CloudAction
         {
             Greet, Casual, Deep, Reroll, Free, Topic, Reply, Continue, Error, Draft, Send, Cancel, End,
-            Follow, Invite, Destination, Speech, Status, EndVisit
+            Follow, Invite, Destination, Speech, Status, EndVisit, Back
         }
 
         private struct CloudControl
@@ -1836,6 +1997,12 @@ namespace ZhongShengMod
 
         private const float PuffTime = .22f, PuffGap = .04f, FadeTime = .14f;
         private const float CloudHitPadding = 14f;
+        private const float CloudGap = 2f * CloudHitPadding + 12f;
+        private static readonly Vector2[] CloudRingDirections =
+        {
+            new Vector2(-1f, -.68f), new Vector2(0f, -1f), new Vector2(1f, -.68f),
+            new Vector2(1.22f, .32f), new Vector2(.73f, 1.32f), new Vector2(-.73f, 1.15f)
+        };
         private readonly CloudControl[] _clouds = new CloudControl[10];
         private CloudPuff[] _liveClouds = new CloudPuff[10], _nextClouds = new CloudPuff[10];
         private readonly List<CloudPuff> _vanishingClouds = new List<CloudPuff>(16);
@@ -1843,6 +2010,10 @@ namespace ZhongShengMod
         private float _cloudTime;
         private int _cloudCount;
         private Rect _profileCard, _cloudSafeArea;
+        private Vector2 _cloudRingCenter;
+        private DialoguePage _cloudRingPage;
+        private int _cloudRingCount;
+        private float _cloudRingDelta;
         private Texture2D _cloudTexture, _highlightCloud, _wideCloud;
         private GUIStyle _cloudLabel, _cloudSpeech;
         private float _cloudStyleUnit;
@@ -1860,8 +2031,13 @@ namespace ZhongShengMod
 
         private static Vector2 ProjectHead(Camera camera, Transform actor, Vector2 fallback)
         {
+            return ProjectActor(camera, actor, fallback, 1.35f);
+        }
+
+        private static Vector2 ProjectActor(Camera camera, Transform actor, Vector2 fallback, float height)
+        {
             if (camera == null) return fallback;
-            Vector3 point = camera.WorldToScreenPoint(actor.position + Vector3.up * (1.35f * Mathf.Abs(actor.lossyScale.y)));
+            Vector3 point = camera.WorldToScreenPoint(actor.position + Vector3.up * (height * Mathf.Abs(actor.lossyScale.y)));
             return point.z > 0f ? GuiPoint(point) : fallback;
         }
 
@@ -1882,28 +2058,16 @@ namespace ZhongShengMod
             switch (session.Page)
             {
                 case DialoguePage.Menu:
-                    bool visiting = _companions.HasGuestVisit(session.Npc);
-                    if (session.CompanionMenu)
-                    {
-                        if (visiting)
-                        {
-                            AddCloud(CloudAction.EndVisit, "结束做客/送客");
-                            if (session.Context.Favor >= 2f) AddCloud(CloudAction.Deep, "深入交流");
-                        }
-                        else
-                        {
-                            string follow = _companions.IsFollowingPlayer(session.Npc) ? "结束同行" :
-                                SocialCompanionManager.FollowLabel(SocialCompanionManager.ResolveFollowPolicy(session.Context));
-                            if (follow != null) AddCloud(CloudAction.Follow, follow);
-                            AddCloud(CloudAction.Invite, "邀约");
-                        }
-                    }
+                    AddCloud(CloudAction.Casual, "日常闲聊");
+                    if (session.Context.Favor >= 2f) AddCloud(CloudAction.Deep, "深入交流");
+                    if (_dialogueAI.IsOnline) AddCloud(CloudAction.Free, "自由聊天", highlight: true);
+                    if (_companions.HasGuestVisit(session.Npc)) AddCloud(CloudAction.EndVisit, "结束做客");
                     else
                     {
-                        AddCloud(CloudAction.Casual, "日常闲聊");
-                        if (visiting) AddCloud(CloudAction.EndVisit, "结束做客/送客");
-                        else if (session.Context.Favor >= 2f) AddCloud(CloudAction.Deep, "深入交流");
-                        if (_dialogueAI.IsOnline) AddCloud(CloudAction.Free, "自由聊天", highlight: true);
+                        AddCloud(CloudAction.Invite, "邀约");
+                        string follow = _companions.IsFollowingPlayer(session.Npc) ? "结束同行" :
+                            SocialCompanionManager.FollowLabel(SocialCompanionManager.ResolveFollowPolicy(session.Context));
+                        if (follow != null) AddCloud(CloudAction.Follow, follow);
                     }
                     AddCloud(CloudAction.Reroll, "换一批");
                     break;
@@ -1934,6 +2098,8 @@ namespace ZhongShengMod
                     AddDestinationCloud(session, SocialDestination.Park, "去公园散步");
                     break;
             }
+            if (session.Page != DialoguePage.Menu && session.Page != DialoguePage.Compose)
+                AddCloud(CloudAction.Back, "返回");
         }
 
         private void AddDestinationCloud(DialogueSession session, SocialDestination destination, string label)
@@ -1942,16 +2108,86 @@ namespace ZhongShengMod
             if ((session.AvailableDestinations & (1 << index)) != 0) AddCloud(CloudAction.Destination, label, index);
         }
 
+        private static Vector2 RingDirection(int index, int count)
+        {
+            if (count == 1) return CloudRingDirections[1];
+            if (count == 2) return CloudRingDirections[index * 2];
+            return CloudRingDirections[count == 5 && index >= 3 ? index + 1 : index];
+        }
+
+        private static Rect MeasureCloudRing(Rect area, int count, Vector2 wanted, out Vector2 size, out Vector2 pitch)
+        {
+            Vector2 min = RingDirection(0, count), max = min;
+            for (int i = 1; i < count; i++)
+            {
+                Vector2 direction = RingDirection(i, count);
+                min = Vector2.Min(min, direction);
+                max = Vector2.Max(max, direction);
+            }
+            Vector2 span = max - min;
+            size = new Vector2(
+                Mathf.Max(1f, Mathf.Min(wanted.x, (area.width - span.x * CloudGap) / (1f + span.x))),
+                Mathf.Max(1f, Mathf.Min(wanted.y, (area.height - span.y * CloudGap) / (1f + span.y))));
+            pitch = size + Vector2.one * CloudGap;
+            return Rect.MinMaxRect(min.x * pitch.x - size.x * .5f, min.y * pitch.y - size.y * .5f,
+                max.x * pitch.x + size.x * .5f, max.y * pitch.y + size.y * .5f);
+        }
+
+        private static Vector2 ClampRingCenter(Vector2 center, Rect footprint, Rect area)
+        {
+            return new Vector2(Mathf.Clamp(center.x, area.xMin - footprint.xMin, area.xMax - footprint.xMax),
+                Mathf.Clamp(center.y, area.yMin - footprint.yMin, area.yMax - footprint.yMax));
+        }
+
+        private static Rect OffsetRect(Rect rect, Vector2 offset)
+        {
+            rect.position += offset;
+            return rect;
+        }
+
+        private static Rect PadRect(Rect rect, float padding)
+        {
+            return Rect.MinMaxRect(rect.xMin - padding, rect.yMin - padding, rect.xMax + padding, rect.yMax + padding);
+        }
+
+        private static void ConsiderSpeechArea(Rect area, Rect desired, ref Rect best, ref float distance)
+        {
+            if (area.width < desired.width || area.height < desired.height) return;
+            Rect candidate = FitCloud(desired, area);
+            float cost = (candidate.center - desired.center).sqrMagnitude;
+            if (cost >= distance) return;
+            best = candidate;
+            distance = cost;
+        }
+
+        private static bool TryPlaceSpeechBesideRing(Rect area, Rect ring, Rect desired, out Rect speech)
+        {
+            speech = desired;
+            float distance = float.PositiveInfinity;
+            ConsiderSpeechArea(Rect.MinMaxRect(area.xMin, area.yMin, area.xMax, ring.yMin - CloudGap),
+                desired, ref speech, ref distance);
+            ConsiderSpeechArea(Rect.MinMaxRect(area.xMin, area.yMin, ring.xMin - CloudGap, area.yMax),
+                desired, ref speech, ref distance);
+            ConsiderSpeechArea(Rect.MinMaxRect(ring.xMax + CloudGap, area.yMin, area.xMax, area.yMax),
+                desired, ref speech, ref distance);
+            ConsiderSpeechArea(Rect.MinMaxRect(area.xMin, ring.yMax + CloudGap, area.xMax, area.yMax),
+                desired, ref speech, ref distance);
+            return !float.IsPositiveInfinity(distance);
+        }
+
         private void RefreshSocialLayout()
         {
             DialogueSession session = _dialogue;
             if (session == null || session.Npc == null) return;
             if (session.Camera == null || !session.Camera.isActiveAndEnabled) session.Camera = Camera.main;
             float unit = SocialUnit;
-            const float gap = 2f * CloudHitPadding + 4f;
-            _profileCard = new Rect(12f * unit, Screen.height * .17f, Mathf.Min(386f * unit, Screen.width * .33f), 246f * unit);
-            float left = Mathf.Max(WithShadow(_profileCard).xMax, GmButtonRect().xMax) + 4f;
-            Rect safe = Rect.MinMaxRect(left, Screen.height * .18f, Screen.width - 5f, Screen.height * .78f);
+            Rect screen = Screen.safeArea;
+            Rect viewport = Rect.MinMaxRect(screen.xMin, Screen.height - screen.yMax, screen.xMax, Screen.height - screen.yMin);
+            _profileCard = new Rect(viewport.xMin + 14f * unit, Mathf.Max(viewport.yMin + 12f, Screen.height * .181f),
+                Mathf.Min(302f * unit, viewport.width * .26f), 328f * unit);
+            float left = Mathf.Max(WithShadow(_profileCard).xMax + 8f * unit, GmButtonRect().xMax) + 4f;
+            Rect safe = Rect.MinMaxRect(left, Mathf.Max(viewport.yMin + 5f, Screen.height * .18f),
+                viewport.xMax - 6f, Mathf.Min(viewport.yMax - 5f, Screen.height * .78f));
             bool composing = session.Page == DialoguePage.Compose;
             if (composing)
             {
@@ -1959,110 +2195,99 @@ namespace ZhongShengMod
                 if (keyboard.height > 0f) safe.yMax = Mathf.Clamp(Screen.height - keyboard.yMax, safe.yMin + 90f, safe.yMax);
                 else if (_freeKeyboard != null && Screen.height >= _keyboardOpenHeight * .87f)
                     safe.yMax = Mathf.Min(safe.yMax, Screen.height * .52f);
-                _profileCard.y = Mathf.Max(4f, Mathf.Min(_profileCard.y, safe.yMax - _profileCard.height));
+                _profileCard.y = Mathf.Max(viewport.yMin + 4f, Mathf.Min(_profileCard.y, safe.yMax - _profileCard.height));
             }
             _cloudSafeArea = safe;
-            Rect placement = Rect.MinMaxRect(safe.xMin + CloudHitPadding, safe.yMin + CloudHitPadding,
-                safe.xMax - CloudHitPadding, safe.yMax - CloudHitPadding);
+            Rect placement = PadRect(safe, -CloudHitPadding);
             Vector2 npc = ProjectHead(session.Camera, session.Npc.transform, new Vector2(Screen.width * .58f, Screen.height * .53f));
-            bool replying = session.Page == DialoguePage.Reply;
-            bool atPlayer = replying || composing || (session.Page == DialoguePage.Result && session.Free);
-            Vector2 anchor = atPlayer ? ProjectHead(session.Camera, session.Player.transform, npc) : npc;
+            Vector2 player = ProjectActor(session.Camera, session.Player.transform, npc, .68f);
             CollectClouds(session);
 
-            int mainCount = _cloudCount;
-            Rect controls = placement;
-            if (mainCount > 0 && _clouds[mainCount - 1].Action == CloudAction.Reroll)
+            int count = _cloudCount;
+            Rect ring = default(Rect), footprint = default(Rect);
+            Vector2 size = default(Vector2), pitch = default(Vector2), center = player, wanted = default(Vector2);
+            if (composing && count == 2)
             {
-                float utilityWidth = Mathf.Min(160f * unit, placement.width), utilityHeight = 80f * unit;
-                _clouds[--mainCount].Bounds = new Rect(placement.xMax - utilityWidth, placement.yMax - utilityHeight,
-                    utilityWidth, utilityHeight);
-                controls.yMax -= utilityHeight + gap;
-            }
-
-            Rect fan = default(Rect);
-            float itemWidth = 0f, itemHeight = 0f, arc = 0f;
-            if (composing && mainCount == 2)
-            {
-                itemWidth = Mathf.Min(150f * unit, controls.width * .31f);
-                itemHeight = Mathf.Min(72f * unit, (controls.height - gap) / 2f);
-                float draftWidth = Mathf.Min(554f * unit, controls.width - itemWidth - gap);
-                float draftHeight = Mathf.Min((session.Draft.Length > 40 ? 190f : 146f) * unit, controls.height);
-                fan = FitCloud(new Rect(anchor.x - draftWidth * .55f, anchor.y - draftHeight - 23f * unit,
-                    draftWidth + gap + itemWidth, Mathf.Max(draftHeight, 2f * itemHeight + gap)), controls);
-                float buttonX = fan.x + draftWidth + gap;
-                _clouds[0].Bounds = new Rect(buttonX, fan.y, itemWidth, itemHeight);
-                _clouds[1].Bounds = new Rect(buttonX, fan.y + itemHeight + gap, itemWidth, itemHeight);
+                float buttonWidth = Mathf.Min(150f * unit, placement.width * .31f);
+                float buttonHeight = Mathf.Min(72f * unit, (placement.height - CloudGap) * .5f);
+                float draftWidth = Mathf.Min(554f * unit, placement.width - buttonWidth - CloudGap);
+                float draftHeight = Mathf.Min((session.Draft.Length > 40 ? 190f : 146f) * unit, placement.height);
+                Vector2 head = ProjectHead(session.Camera, session.Player.transform, player);
+                Rect draft = FitCloud(new Rect(head.x - draftWidth * .55f, head.y - draftHeight - 23f * unit,
+                    draftWidth + CloudGap + buttonWidth, Mathf.Max(draftHeight, 2f * buttonHeight + CloudGap)), placement);
+                float x = draft.x + draftWidth + CloudGap;
+                _clouds[0].Bounds = new Rect(x, draft.y, buttonWidth, buttonHeight);
+                _clouds[1].Bounds = new Rect(x, draft.y + buttonHeight + CloudGap, buttonWidth, buttonHeight);
                 AddCloud(CloudAction.Draft, session.DraftLabel);
-                _clouds[_cloudCount - 1].Bounds = new Rect(fan.x, fan.y, draftWidth, draftHeight);
+                _clouds[_cloudCount - 1].Bounds = new Rect(draft.x, draft.y, draftWidth, draftHeight);
             }
-            else if (mainCount > 0)
+            else if (count > 0)
             {
-                itemWidth = Mathf.Min((replying ? 282f : 172f) * unit, (controls.width - gap * (mainCount - 1)) / mainCount);
+                bool replying = session.Page == DialoguePage.Reply;
                 int longest = 0;
                 if (replying)
-                    for (int i = 0; i < mainCount; i++) longest = Math.Max(longest, _clouds[i].Label.Length);
-                arc = mainCount > 1 ? 52f * unit : 0f;
-                float requested = (replying ? longest > 38 ? 176f : longest > 30 ? 149f : 122f : 100f) * unit;
-                itemHeight = Mathf.Min(requested, controls.height - arc);
-                float span = mainCount * itemWidth + (mainCount - 1) * gap;
-                fan = FitCloud(new Rect(anchor.x - span / 2f, anchor.y - itemHeight - arc - 15f * unit,
-                    span, itemHeight + arc), controls);
+                    for (int i = 0; i < count; i++) longest = Math.Max(longest, _clouds[i].Label.Length);
+                float height = replying ? longest > 38 ? 172f : longest > 30 ? 148f : 122f : 94f;
+                wanted = new Vector2((replying ? 277f : 170f) * unit, height * unit);
+                footprint = MeasureCloudRing(placement, count, wanted, out size, out pitch);
+                Vector2 target = ClampRingCenter(player, footprint, placement);
+                center = count != _cloudRingCount || session.Page != _cloudRingPage ? target :
+                    ClampRingCenter(Vector2.Lerp(_cloudRingCenter, target, _cloudRingDelta), footprint, placement);
+                ring = OffsetRect(footprint, center);
             }
 
             bool speechVisible = !composing && (session.Pending != null || session.Turn != null);
             Rect speech = default(Rect);
-            float stackScale = 1f;
             if (speechVisible)
             {
                 string line = session.Turn == null ? session.Thinking : session.Turn.Line;
-                float width = Mathf.Min(574f * unit, controls.width);
-                float height = Mathf.Min((line.Length > 79 ? 214f : line.Length > 42 ? 174f : 140f) * unit, controls.height);
-                speech = FitCloud(new Rect(npc.x - width / 2f, npc.y - height - 26f * unit, width, height), controls);
-                if (mainCount > 0 && fan.Overlaps(speech))
+                float width = Mathf.Min(574f * unit, placement.width);
+                float height = Mathf.Min((line.Length > 79 ? 214f : line.Length > 42 ? 174f : 140f) * unit, placement.height);
+                Rect desired = FitCloud(new Rect(npc.x - width * .5f, npc.y - height - 26f * unit, width, height), placement);
+                speech = desired;
+                if (count > 0 && PadRect(ring, CloudGap).Overlaps(desired) &&
+                    !TryPlaceSpeechBesideRing(placement, ring, desired, out speech))
                 {
-                    if (fan.yMin - gap - height >= controls.yMin) speech.y = fan.yMin - gap - height;
-                    else if (speech.yMax + gap + fan.height <= controls.yMax) fan.y = speech.yMax + gap;
-                    else if (fan.xMax + gap + width <= controls.xMax) speech.x = fan.xMax + gap;
-                    else if (fan.xMin - gap - width >= controls.xMin) speech.x = fan.xMin - gap - width;
-                    else if (fan.yMax + gap + height <= controls.yMax) speech.y = fan.yMax + gap;
-                    else
-                    {
-                        // A short viewport still needs separate hit areas for the text and every reply.
-                        stackScale = Mathf.Min(1f, (controls.height - gap) / (fan.height + height));
-                        itemHeight *= stackScale;
-                        arc *= stackScale;
-                        fan.height = itemHeight + arc;
-                        speech.height *= stackScale;
-                        float stackHeight = speech.height + gap + fan.height;
-                        speech.y = Mathf.Clamp(speech.y, controls.yMin, controls.yMax - stackHeight);
-                        fan.y = speech.yMax + gap;
-                    }
+                    // Separate speech and controls when the two characters project to the same space.
+                    speech.y = placement.yMin;
+                    speech.height = Mathf.Min(height, placement.height * .31f);
+                    Rect replyArea = Rect.MinMaxRect(placement.xMin, speech.yMax + CloudGap, placement.xMax, placement.yMax);
+                    footprint = MeasureCloudRing(replyArea, count, wanted, out size, out pitch);
+                    center = ClampRingCenter(center, footprint, replyArea);
+                    ring = OffsetRect(footprint, center);
                 }
                 AddCloud(CloudAction.Speech, line);
                 _clouds[_cloudCount - 1].Bounds = speech;
-                _clouds[_cloudCount - 1].FontScale = stackScale;
+                _clouds[_cloudCount - 1].FontScale = Mathf.Clamp(speech.height / height, .60f, 1f);
                 if (session.Turn != null)
                     _clouds[_cloudCount - 1].Header = session.ReplyHintUntil > Time.realtimeSinceStartup
                         ? session.SpeechHint : session.Context.Npc.Name;
             }
 
-            for (int i = 0; !composing && i < mainCount; i++)
+            if (!composing && count > 0)
             {
-                float offset = mainCount == 1 ? 0f : Mathf.Abs(2f * i / (mainCount - 1f) - 1f);
-                _clouds[i].Bounds = new Rect(fan.x + i * (itemWidth + gap), fan.y + offset * offset * arc, itemWidth, itemHeight);
-                _clouds[i].FontScale = stackScale;
+                _cloudRingCenter = center;
+                _cloudRingCount = count;
+                _cloudRingPage = session.Page;
+                float textScale = Mathf.Clamp(Mathf.Min(size.x / wanted.x, size.y / wanted.y), .56f, 1f);
+                for (int i = 0; i < count; i++)
+                {
+                    Vector2 position = center + Vector2.Scale(RingDirection(i, count), pitch);
+                    _clouds[i].Bounds = new Rect(position - size * .5f, size);
+                    _clouds[i].FontScale = textScale;
+                }
             }
+            else _cloudRingCount = 0;
 
             float elapsed = Time.realtimeSinceStartup - session.ResultAt;
             if (!composing && !string.IsNullOrEmpty(session.Status) && elapsed < 5f)
             {
-                float width = Mathf.Min(515f * unit, controls.width), height = 58f * unit;
-                float top = speechVisible ? speech.yMin : mainCount != 0 ? fan.yMin : anchor.y;
+                float width = Mathf.Min(515f * unit, placement.width), height = 58f * unit;
+                float top = speechVisible ? speech.yMin : count != 0 ? ring.yMin : player.y;
                 float y = top - height - (7f + 12f * Mathf.Clamp01(elapsed / 5f)) * unit;
-                if (y < controls.yMin) y = Mathf.Max(fan.yMax, speech.yMax) + 8f * unit;
-                Rect status = FitCloud(new Rect(npc.x - width / 2f, y, width, height), controls);
-                if ((mainCount == 0 || !status.Overlaps(fan)) && (!speechVisible || !status.Overlaps(speech)))
+                if (y < placement.yMin) y = Mathf.Max(ring.yMax, speech.yMax) + 8f * unit;
+                Rect status = FitCloud(new Rect(npc.x - width * .5f, y, width, height), placement);
+                if ((count == 0 || !status.Overlaps(ring)) && (!speechVisible || !status.Overlaps(speech)))
                 {
                     AddCloud(CloudAction.Status, session.Status);
                     _clouds[_cloudCount - 1].Bounds = status;
@@ -2070,18 +2295,15 @@ namespace ZhongShengMod
             }
 
             for (int i = 0; i < _cloudCount; i++)
-            {
-                Rect rect = FitCloud(_clouds[i].Bounds, placement);
-                _clouds[i].Bounds = rect;
-                _clouds[i].Hit = Rect.MinMaxRect(rect.xMin - CloudHitPadding, rect.yMin - CloudHitPadding,
-                    rect.xMax + CloudHitPadding, rect.yMax + CloudHitPadding);
-            }
+                _clouds[i].Hit = PadRect(_clouds[i].Bounds, CloudHitPadding);
             RefreshCloudPuffs();
         }
 
         private void AdvanceClouds()
         {
-            _cloudTime += Time.unscaledDeltaTime;
+            float elapsed = Time.unscaledDeltaTime;
+            _cloudTime += elapsed;
+            _cloudRingDelta = 1f - Mathf.Exp(-21f * elapsed);
             for (int i = _vanishingClouds.Count - 1; i >= 0; i--)
                 if (_cloudTime - _vanishingClouds[i].Start >= FadeTime) _vanishingClouds.RemoveAt(i);
         }
@@ -2149,7 +2371,7 @@ namespace ZhongShengMod
         private void RetireDialogueClouds()
         {
             for (int i = 0; i < _liveCloudCount; i++) RetireCloud(_liveClouds[i]);
-            _liveCloudCount = _cloudCount = 0;
+            _liveCloudCount = _cloudCount = _cloudRingCount = 0;
         }
 
         private bool FadingCloudContains(Vector2 point)
@@ -2164,10 +2386,10 @@ namespace ZhongShengMod
             if (WithShadow(_profileCard).Contains(point)) return true;
             for (int i = 0; i < _liveCloudCount; i++)
             {
-                CloudControl cloud = _liveClouds[i].Control;
-                if (IsCloudButton(cloud) && cloud.Hit.Contains(point)) return true;
+                CloudPuff puff = _liveClouds[i];
                 float opacity;
-                if (PuffBounds(_liveClouds[i], out opacity).Contains(point) && opacity > 0f) return true;
+                Rect drawn = PuffBounds(puff, out opacity);
+                if (opacity > 0f && (IsCloudButton(puff.Control) ? CloudHit(puff, drawn) : drawn).Contains(point)) return true;
             }
             return FadingCloudContains(point);
         }
@@ -2177,28 +2399,49 @@ namespace ZhongShengMod
             return cloud.Action != CloudAction.Speech && cloud.Action != CloudAction.Status;
         }
 
+        private Rect CloudHit(CloudPuff puff, Rect drawn)
+        {
+            if (_cloudTime - puff.Start >= PuffTime) return puff.Control.Hit;
+            return Rect.MinMaxRect(Mathf.Max(_cloudSafeArea.xMin, drawn.xMin - CloudHitPadding),
+                Mathf.Max(_cloudSafeArea.yMin, drawn.yMin - CloudHitPadding),
+                Mathf.Min(_cloudSafeArea.xMax, drawn.xMax + CloudHitPadding),
+                Mathf.Min(_cloudSafeArea.yMax, drawn.yMax + CloudHitPadding));
+        }
+
         private CloudControl? CloudAt(Vector2 point)
         {
             if (_dialogue == null || _aiSettingsOpen || _aiDiagnostic != null || _inputCommit != null) return null;
-            CloudControl? speech = null;
+            CloudControl? nearest = null, speech = null;
+            float distance = float.PositiveInfinity;
             for (int i = 0; i < _liveCloudCount; i++)
             {
                 CloudPuff puff = _liveClouds[i];
-                if (!puff.Control.Hit.Contains(point) || _cloudTime <= puff.Start) continue;
-                if (IsCloudButton(puff.Control)) return puff.Control;
-                if (puff.Control.Action == CloudAction.Speech && _dialogue.Page == DialoguePage.Reply && _dialogue.Turn != null)
-                    speech = puff.Control;
+                if (_cloudTime <= puff.Start) continue;
+                float opacity;
+                Rect drawn = PuffBounds(puff, out opacity);
+                CloudControl cloud = puff.Control;
+                cloud.Hit = CloudHit(puff, drawn);
+                if (!cloud.Hit.Contains(point)) continue;
+                if (IsCloudButton(cloud))
+                {
+                    if (drawn.Contains(point)) return cloud;
+                    float cost = (point - drawn.center).sqrMagnitude;
+                    if (cost < distance) { distance = cost; nearest = cloud; }
+                }
+                else if (cloud.Action == CloudAction.Speech && _dialogue.Page == DialoguePage.Reply && _dialogue.Turn != null)
+                    speech = cloud;
             }
-            return speech;
+            return nearest ?? speech;
         }
 
-        private bool ClickedCloud(CloudControl cloud)
+        private bool ClickedCloud(CloudPuff puff)
         {
             if (_consumed || !_tapValid || !_tapCloud.HasValue || _inputCommit != null) return false;
-            CloudControl began = _tapCloud.Value;
+            CloudControl cloud = puff.Control, began = _tapCloud.Value;
             if (began.Action != cloud.Action || began.Index != cloud.Index ||
-                (cloud.Action != CloudAction.Draft && began.Label != cloud.Label) ||
-                (!began.Hit.Contains(_tapPos) && !cloud.Hit.Contains(_tapPos))) return false;
+                (cloud.Action != CloudAction.Draft && began.Label != cloud.Label)) return false;
+            float opacity;
+            if (!began.Hit.Contains(_tapPos) && !CloudHit(puff, PuffBounds(puff, out opacity)).Contains(_tapPos)) return false;
             _consumed = true;
             return true;
         }
@@ -2210,7 +2453,7 @@ namespace ZhongShengMod
             for (int i = 0; i < _liveCloudCount; i++)
             {
                 CloudPuff puff = _liveClouds[i];
-                if (!ClickedCloud(puff.Control)) continue;
+                if (!ClickedCloud(puff)) continue;
                 if (IsCloudButton(puff.Control))
                 {
                     RetireCloud(puff);
@@ -2281,21 +2524,247 @@ namespace ZhongShengMod
             return texture;
         }
 
+        private void BuildComicArtwork()
+        {
+            _handsetArt = RasterComic(104, 130, "ZhongShengHandset", p => PaintPhone(p, true));
+            _handsetDockArt = RasterComic(132, 106, "ZhongShengHandsetDock", PaintHandsetDock);
+            _phoneArt = RasterComic(236, 410, "ZhongShengPhoneCase", p => PaintPhone(p, false));
+            _profileArt = RasterComic(206, 224, "ZhongShengProfilePaper", PaintProfilePaper);
+            _inkDotArt = RasterComic(32, 32, "ZhongShengInkDot", p =>
+            {
+                float edge = (p - new Vector2(.5f, .5f)).magnitude - .45f;
+                Color color = Color.Lerp(Color.black, Color.white, InkCoverage(edge + .055f, .025f));
+                color.a = InkCoverage(edge, .027f);
+                return color;
+            });
+            _contactAvatars = new Texture2D[6];
+            for (int i = 0; i < _contactAvatars.Length; i++)
+            {
+                int age = i / 2;
+                bool male = i % 2 != 0;
+                _contactAvatars[i] = RasterComic(80, 80, "ZhongShengContactAvatar", p => PaintAvatar(p, age, male));
+            }
+        }
+
+        private static Texture2D RasterComic(int width, int height, string title, Func<Vector2, Color> paint)
+        {
+            var pixels = new Color32[width * height];
+            for (int y = 0; y < height; y++)
+                for (int x = 0; x < width; x++)
+                    pixels[y * width + x] = paint(new Vector2((x + .5f) / width, 1f - (y + .5f) / height));
+            var texture = new Texture2D(width, height, TextureFormat.RGBA32, false);
+            texture.name = title;
+            texture.wrapMode = TextureWrapMode.Clamp;
+            texture.filterMode = FilterMode.Bilinear;
+            texture.SetPixels32(pixels);
+            texture.Apply(false, true);
+            return texture;
+        }
+
+        private static float InkCoverage(float distance, float feather)
+        {
+            return Mathf.Clamp01(.5f - distance / feather);
+        }
+
+        private static float RoundBoxDistance(Vector2 p, Vector2 center, Vector2 half, float radius)
+        {
+            Vector2 d = p - center;
+            float x = Mathf.Abs(d.x) - half.x + radius, y = Mathf.Abs(d.y) - half.y + radius;
+            return new Vector2(Mathf.Max(x, 0f), Mathf.Max(y, 0f)).magnitude + Mathf.Min(Mathf.Max(x, y), 0f) - radius;
+        }
+
+        private static float LineDistance(Vector2 p, Vector2 from, Vector2 to)
+        {
+            Vector2 line = to - from, delta = p - from;
+            return (delta - line * Mathf.Clamp01(Vector2.Dot(delta, line) / line.sqrMagnitude)).magnitude;
+        }
+
+        private static Color Stroke(Color paper, Color ink, float distance, float weight, float feather = .008f)
+        {
+            return Color.Lerp(paper, ink, InkCoverage(distance - weight, feather));
+        }
+
+        private static Color PaintPhone(Vector2 uv, bool handset)
+        {
+            float aspect = handset ? 1.25f : 1.74f;
+            Vector2 p = new Vector2(uv.x, uv.y * aspect);
+            float rough = .0024f * Mathf.Sin(41f * uv.x + 29f * uv.y) + .0013f * Mathf.Sin(83f * uv.y);
+            float edge = RoundBoxDistance(p, new Vector2(.5f, aspect * .5f),
+                new Vector2(handset ? .438f : .482f, aspect * (handset ? .463f : .491f)), handset ? .113f : .123f) + rough;
+            if (edge >= .007f) return Color.clear;
+            float border = handset ? .036f : .014f, inner = handset ? .074f : .030f;
+            Color casing = Color.Lerp(CaseLight, PaperEdge, .15f + .3f * uv.x + .16f * uv.y);
+            Color color = Color.Lerp(Color.black, casing, InkCoverage(edge + border, .009f));
+            color = Stroke(color, new Color(.26f, .22f, .17f), Mathf.Abs(edge + inner), handset ? .009f : .003f);
+
+            float screenTop = handset ? .17f : .085f, screenBottom = handset ? .758f : .909f;
+            float screenEdge = RoundBoxDistance(p, new Vector2(.5f, aspect * (screenTop + screenBottom) * .5f),
+                new Vector2(handset ? .324f : .448f, aspect * (screenBottom - screenTop) * .5f), handset ? .061f : .065f);
+            Color screenColor = Color.Lerp(Color.black, PaperLight, InkCoverage(screenEdge + (handset ? .025f : .007f), .009f));
+            if (handset && screenEdge < -.026f)
+            {
+                Color highlight = new Color(.62f, .59f, .52f);
+                for (int i = 0; i < 3; i++)
+                {
+                    float offset = i * .076f;
+                    screenColor = Stroke(screenColor, highlight, LineDistance(uv, new Vector2(.28f + offset, .49f + offset * .45f),
+                        new Vector2(.51f + offset, .29f + offset * .45f)), i == 0 ? .009f : .0045f);
+                }
+            }
+            color = Color.Lerp(color, screenColor, InkCoverage(screenEdge, .01f));
+
+            float speakerY = aspect * (handset ? .108f : .050f);
+            color = Stroke(color, Color.black, LineDistance(p, new Vector2(.398f, speakerY), new Vector2(.602f, speakerY)),
+                handset ? .020f : .010f);
+            color = Stroke(color, PaperEdge, LineDistance(p, new Vector2(.423f, speakerY - .004f), new Vector2(.577f, speakerY - .004f)),
+                handset ? .005f : .003f);
+            color = Stroke(color, Color.black, (p - new Vector2(.672f, speakerY)).magnitude, handset ? .019f : .011f);
+            float homeRadius = handset ? .071f : .045f;
+            float home = (p - new Vector2(.5f, aspect * (handset ? .856f : .951f))).magnitude - homeRadius;
+            color = Stroke(color, Color.black, home, 0f);
+            color = Stroke(color, PaperLight, home, handset ? -.024f : -.007f);
+            color.a = InkCoverage(edge, .009f);
+            return color;
+        }
+
+        private static Color PaintHandsetDock(Vector2 p)
+        {
+            float edge = HandsetDockEdge(new Vector2(p.x, p.y * HandsetDockHeight / HandsetDockWidth));
+            Color color = new Color(.008f, .008f, .008f);
+            color.a = InkCoverage(edge, .008f);
+            return color;
+        }
+
+        private static float HandsetDockEdge(Vector2 point)
+        {
+            const float radius = .494f;
+            float x = point.x - .5f;
+            float y = Mathf.Min(0f, point.y - .5f);
+            return Mathf.Sqrt(x * x + y * y) - radius;
+        }
+
+        private static Color PaintProfilePaper(Vector2 p)
+        {
+            float x = p.x, y = p.y;
+            float left = .019f + .005f * Mathf.Sin(y * 25f) + .003f * Mathf.Sin(y * 52f);
+            float right = .979f + .004f * Mathf.Sin(y * 21f);
+            float top = .016f + .003f * Mathf.Sin(x * 31f);
+            float bottom = .982f + .006f * Mathf.Sin(x * 18f) - .004f * Mathf.Sin(x * 37f);
+            float side = Mathf.Max(left - x, x - right);
+            float edge = Mathf.Max(Mathf.Max(side, Mathf.Max(top - y, y - bottom)),
+                Mathf.Max((x - y - .878f) * .707f, (y - x - .923f) * .707f));
+            if (edge >= .007f) return Color.clear;
+            Color paper = Color.Lerp(PaperLight, PaperEdge, .11f + .12f * x + .06f * y);
+            if (x > .871f && y < .107f)
+            {
+                float crease = LineDistance(p, new Vector2(.877f, .022f), new Vector2(.960f, .096f));
+                paper = Stroke(paper, PaperEdge, crease, .027f);
+                paper = Stroke(paper, new Color(.36f, .31f, .23f), crease, .0027f);
+            }
+            paper = Stroke(paper, new Color(.33f, .29f, .23f), Mathf.Abs(edge + .029f), .0028f);
+            Color color = Color.Lerp(Color.black, paper, InkCoverage(edge + .011f, .006f));
+            color.a = InkCoverage(edge, .007f);
+            return color;
+        }
+
+        private static float EllipseDistance(Vector2 p, float x, float y, float w, float h)
+        {
+            return (new Vector2((p.x - x) / w, (p.y - y) / h).magnitude - 1f) * Mathf.Min(w, h);
+        }
+
+        private static Color PaintAvatar(Vector2 p, int age, bool male)
+        {
+            float edge = EllipseDistance(p, .5f, .5f, .474f, .477f);
+            if (edge >= .009f) return Color.clear;
+            Color wash = Color.Lerp(new Color(.957f, .908f, .775f), PaperLight, p.y * .6f);
+            Color color = Color.Lerp(Color.black, wash, InkCoverage(edge + .025f, .014f));
+            Color hair = new Color(.116f, .097f, .084f);
+            Color skin = new Color(1f, .963f, .895f);
+            float shoulders = EllipseDistance(p, .5f, .901f, age == 0 ? .27f : .34f, .184f);
+            color = Stroke(color, Color.black, shoulders, .013f);
+            color = Stroke(color, male ? new Color(.66f, .67f, .59f) : new Color(.81f, .68f, .47f), shoulders, -.008f);
+            if (!male)
+            {
+                float side = age == 0 ? Mathf.Min(EllipseDistance(p, .225f, .47f, .125f, .163f),
+                    EllipseDistance(p, .775f, .47f, .125f, .163f)) : age == 1
+                    ? EllipseDistance(p, .50f, .46f, .321f, .289f) : EllipseDistance(p, .691f, .253f, .133f, .137f);
+                color = Stroke(color, hair, side, .014f);
+            }
+            float face = EllipseDistance(p, .50f, .489f, age == 0 ? .240f : .224f, age == 0 ? .247f : .283f);
+            color = Stroke(color, hair, face, .019f);
+            color = Stroke(color, skin, face, -.001f);
+            float fringe = .388f + (male ? .106f : .141f) * (.54f - p.x) + .018f * Mathf.Sin(35f * p.x);
+            float cap = Mathf.Max(face - .025f, p.y - fringe);
+            color = Stroke(color, hair, cap, .008f);
+            if (male && age == 1)
+                color = Stroke(color, hair, LineDistance(p, new Vector2(.36f, .283f), new Vector2(.279f, .216f)), .042f);
+            color = Stroke(color, new Color(.39f, .32f, .24f),
+                LineDistance(p, new Vector2(.339f, .337f), new Vector2(.467f, .263f)), .007f);
+            float eyes = Mathf.Min(EllipseDistance(p, .418f, .516f, .021f, .033f),
+                EllipseDistance(p, .585f, .516f, .021f, .033f));
+            color = Stroke(color, hair, eyes, 0f);
+            float smile = Mathf.Min(LineDistance(p, new Vector2(.457f, .620f), new Vector2(.50f, .640f)),
+                LineDistance(p, new Vector2(.50f, .640f), new Vector2(.544f, .610f)));
+            color = Stroke(color, hair, smile, .008f);
+            color = Stroke(color, Color.black, Mathf.Abs(edge + .007f), .009f);
+            color.a = InkCoverage(edge, .012f);
+            return color;
+        }
+
+        private static void DrawComicTexture(Rect bounds, Texture2D texture, bool shadow = false)
+        {
+            if (Event.current.type != EventType.Repaint || texture == null) return;
+            Color previous = GUI.color;
+            if (shadow)
+            {
+                GUI.color = new Color(0f, 0f, 0f, .34f);
+                GUI.DrawTexture(OffsetRect(bounds, new Vector2(5f, 6f) * SocialUnit), texture);
+            }
+            GUI.color = Color.white;
+            GUI.DrawTexture(bounds, texture);
+            GUI.color = previous;
+        }
+
+        private void DrawInkDot(Rect bounds, Color color)
+        {
+            if (Event.current.type != EventType.Repaint || _inkDotArt == null) return;
+            Color previous = GUI.color;
+            GUI.color = color;
+            GUI.DrawTexture(bounds, _inkDotArt);
+            GUI.color = previous;
+        }
+
         private void EnsureComicStyles()
         {
-            if (_comicFrame != null) return;
-            _comicFrameTexture = BuildComicFrame();
-            _comicFrame = new GUIStyle { border = new RectOffset(14, 14, 14, 14) };
-            _comicFrame.normal.background = _comicFrameTexture;
-            _comicTitle = new GUIStyle(_ttl) { alignment = TextAnchor.MiddleLeft, padding = ComicButtonPadding };
-            _comicTitle.normal.textColor = Color.black;
-            _comicSmall = new GUIStyle(_lbs) { alignment = TextAnchor.MiddleLeft, wordWrap = true };
-            _comicSmall.normal.textColor = Color.black;
-            _comicCentered = new GUIStyle(_btS) { fontStyle = FontStyle.Bold, padding = new RectOffset(4, 4, 4, 4) };
-            _comicCentered.normal.textColor = Color.black;
-            _comicAnswer = new GUIStyle(_comicCentered) { alignment = TextAnchor.MiddleLeft, wordWrap = true, padding = ComicButtonPadding };
-            _cloudLabel = new GUIStyle(_comicCentered) { wordWrap = true, padding = new RectOffset() };
-            _cloudSpeech = new GUIStyle(_cloudLabel) { fontStyle = FontStyle.Normal };
+            if (_comicFrame == null)
+            {
+                _comicFrameTexture = BuildComicFrame();
+                _comicFrame = new GUIStyle { border = new RectOffset(14, 14, 14, 14) };
+                _comicFrame.normal.background = _comicFrameTexture;
+                _comicTitle = new GUIStyle(_ttl) { alignment = TextAnchor.MiddleLeft, padding = ComicButtonPadding };
+                _comicTitle.normal.textColor = Color.black;
+                _comicSmall = new GUIStyle(_lbs) { alignment = TextAnchor.MiddleLeft, wordWrap = true };
+                _comicSmall.normal.textColor = Color.black;
+                _comicCentered = new GUIStyle(_btS) { fontStyle = FontStyle.Bold, padding = new RectOffset(4, 4, 4, 4) };
+                _comicCentered.normal.textColor = Color.black;
+                _comicAnswer = new GUIStyle(_comicCentered) { alignment = TextAnchor.MiddleLeft, wordWrap = true, padding = ComicButtonPadding };
+                _cloudLabel = new GUIStyle(_comicCentered) { wordWrap = true, padding = new RectOffset() };
+                _cloudSpeech = new GUIStyle(_cloudLabel) { fontStyle = FontStyle.Normal };
+                _phoneName = new GUIStyle(_comicTitle) { padding = new RectOffset(), clipping = TextClipping.Clip };
+                _phoneMeta = new GUIStyle(_comicSmall) { wordWrap = false, clipping = TextClipping.Clip };
+                _profilePreference = new GUIStyle(_comicSmall) { alignment = TextAnchor.UpperLeft, clipping = TextClipping.Clip };
+            }
+            float unit = SocialUnit;
+            if (_cloudStyleUnit == unit) return;
+            _cloudStyleUnit = unit;
+            _cloudLabel.fontSize = Mathf.RoundToInt(25f * unit);
+            _cloudSpeech.fontSize = Mathf.RoundToInt(23f * unit);
+            _comicCentered.fontSize = Mathf.RoundToInt(24f * unit);
+            _comicSmall.fontSize = Mathf.RoundToInt(22f * unit);
+            _comicAnswer.fontSize = Mathf.RoundToInt(24f * unit);
+            _phoneName.fontSize = Mathf.RoundToInt(22f * unit);
+            _phoneMeta.fontSize = Mathf.RoundToInt(18f * unit);
+            _profilePreference.fontSize = Mathf.RoundToInt(20f * unit);
         }
 
         private static Texture2D BuildComicFrame()
@@ -2402,15 +2871,6 @@ namespace ZhongShengMod
         {
             EnsureComicStyles();
             float unit = SocialUnit;
-            if (_cloudStyleUnit != unit)
-            {
-                _cloudStyleUnit = unit;
-                _cloudLabel.fontSize = Mathf.RoundToInt(25f * unit);
-                _cloudSpeech.fontSize = Mathf.RoundToInt(23f * unit);
-                _comicCentered.fontSize = Mathf.RoundToInt(24f * unit);
-                _comicSmall.fontSize = Mathf.RoundToInt(23f * unit);
-                _comicAnswer.fontSize = Mathf.RoundToInt(24f * unit);
-            }
 
             DrawDialogueProfile(session, unit);
             if (_dialogue != session || _aiSettingsOpen) return;
@@ -2441,25 +2901,31 @@ namespace ZhongShengMod
         private void DrawDialogueProfile(DialogueSession session, float unit)
         {
             Rect card = _profileCard;
-            ComicCard(card, ComicPaper, true);
-            float inset = 9f * unit, gap = 7f * unit, line = 34f * unit;
+            DrawComicTexture(card, _profileArt, shadow: true);
+            float inset = 17f * unit, gap = 8f * unit;
             float x = card.x + inset, width = card.width - inset * 2;
-            Rect name = new Rect(x, card.y + inset, width, 39f * unit);
+            Rect name = new Rect(x, card.y + inset + 3f * unit, width - 11f * unit, 45f * unit);
             ComicCard(name, ComicGinger);
             GUI.Label(name, session.Context.Npc.Name, _comicCentered);
-            GUI.Label(new Rect(x, name.yMax, width, line), session.Card, _comicSmall);
-            GUI.Label(new Rect(x, name.yMax + line * .84f, width, line), session.FavorLine, _comicSmall);
-            GUI.Label(new Rect(x, name.yMax + line * 1.7f, width, line), session.Likes, _comicSmall);
-            GUI.Label(new Rect(x, name.yMax + line * 2.6f, width, line), session.Dislikes, _comicSmall);
-            const int buttons = 4;
-            float button = (width - (buttons - 1) * gap) / buttons;
-            float y = card.yMax - inset - 47f * unit, height = 47f * unit;
+            GUI.Label(new Rect(x + 5f * unit, name.yMax + 6f * unit, width - 5f * unit, 32f * unit), session.Card, _comicSmall);
+            GUI.Label(new Rect(x + 5f * unit, name.yMax + 38f * unit, width - 5f * unit, 32f * unit), session.FavorLine, _comicSmall);
+            DrawProfilePreference(new Rect(x, name.yMax + 80f * unit, width, 51f * unit), "喜欢", session.Likes, unit);
+            DrawProfilePreference(new Rect(x, name.yMax + 132f * unit, width, 51f * unit), "不喜欢", session.Dislikes, unit);
+            float button = (width - gap) * .5f;
+            float y = card.yMax - inset - 49f * unit, height = 49f * unit;
             bool composing = session.Page == DialoguePage.Compose;
             if (ComicButton(new Rect(x, y, button, height), "人设卡", !composing)) EditPersona(session);
-            if (ComicButton(new Rect(x + button + gap, y, button, height), "AI设置", !composing)) OpenAiSettings();
-            if (ComicButton(new Rect(x + 2 * (button + gap), y, button, height), "返回", session.Page != DialoguePage.Menu && session.Pending == null))
-                ShowSocialMenu(session);
-            if (ComicButton(new Rect(x + 3 * (button + gap), y, button, height), "离开")) CloseDialogue();
+            if (ComicButton(new Rect(x + button + gap, y, button, height), "结束交谈")) CloseDialogue();
+        }
+
+        private void DrawProfilePreference(Rect row, string label, string value, float unit)
+        {
+            float tagWidth = 77f * unit;
+            Rect tag = new Rect(row.x, row.y, tagWidth, 33f * unit);
+            ComicCard(tag, PaperLight);
+            GUI.Label(new Rect(tag.x + 8f * unit, tag.y, tag.width - 8f * unit, tag.height), label, _phoneMeta);
+            GUI.Label(new Rect(row.x + tagWidth + 9f * unit, row.y + 4f * unit, row.width - tagWidth - 9f * unit,
+                row.height - 6f * unit), value, _profilePreference);
         }
 
         private void HandleCloud(DialogueSession session, CloudControl cloud)
@@ -2469,16 +2935,8 @@ namespace ZhongShengMod
                 case CloudAction.Greet: GreetNpc(session); break;
                 case CloudAction.Casual: ShowSocialTopics(session, DialogueGroup.Daily, false); break;
                 case CloudAction.Deep: ShowSocialTopics(session, DialogueGroup.Deep, false); break;
-                case CloudAction.Reroll:
-                    if (session.Page == DialoguePage.Menu)
-                    {
-                        session.CompanionMenu = !session.CompanionMenu;
-                        session.Turn = null;
-                        session.Status = null;
-                        RefreshSocialLayout();
-                    }
-                    else ShowSocialTopics(session, DialogueGroup.Daily, true);
-                    break;
+                case CloudAction.Reroll: ShowSocialTopics(session, DialogueGroup.Daily, true); break;
+                case CloudAction.Back: ShowSocialMenu(session); break;
                 case CloudAction.Free:
                 case CloudAction.Draft: OpenFreeDialogue(session); break;
                 case CloudAction.Send: SendFreeDialogue(session); break;
@@ -7275,7 +7733,7 @@ namespace ZhongShengMod
         }
 
         internal bool TryInviteRemote(global::Player player, global::Npc npc, global::GameSceneManager manager,
-            bool park, Action<string> notify, out SocialInvitation invite, out string line)
+            global::GameScene meeting, Action<string> notify, out SocialInvitation invite, out string line)
         {
             invite = null;
             line = "我现在走不开，咱们改天再约。";
@@ -7283,7 +7741,7 @@ namespace ZhongShengMod
                 (_current != null && _current.Visit != null) || npc._currentScene == null) return false;
             global::GameScene origin = manager.currentScene;
             if (origin == null || origin.sceneID <= 1 || !origin.gameObject.activeInHierarchy) return false;
-            if (npc._currentScene == origin && !park)
+            if (npc._currentScene == origin && meeting == null)
             {
                 line = "我就在附近，见面说吧。";
                 return false;
@@ -7296,15 +7754,16 @@ namespace ZhongShengMod
                     "我手头还有事，晚点再约吧。";
                 return false;
             }
-            global::GameScene target = park ? FindPhoneMeetingPlace(player, manager) : origin;
-            if (target == null || !CanEnterWithPlayer(player, npc, manager, npc._currentScene, target))
+            global::GameScene target = meeting ?? origin;
+            if ((meeting != null && !IsPhoneMeetingPlace(player, manager, meeting)) ||
+                !CanEnterWithPlayer(player, npc, manager, npc._currentScene, target))
             {
                 line = "我现在进不去那里，换个地方吧。";
                 return false;
             }
             global::GameScene playerHome = player.Info.Family == null ? null : player.Info.Family.home;
             global::GameScene npcHome = npc.Info.Family == null ? null : npc.Info.Family.home;
-            SocialDestination destination = park ? SocialDestination.Park :
+            SocialDestination destination = meeting != null ? SocialDestination.Park :
                 IsInHome(target, playerHome) ? SocialDestination.PlayerHome :
                 IsInHome(target, npcHome) ? SocialDestination.NpcHome : SocialDestination.Here;
             if (IsHomeVisit(destination) && !GuestVisitSession.VisitingHours(global::GameWorld.Time))
@@ -7315,22 +7774,22 @@ namespace ZhongShengMod
             End(null);
             _travel = invite = new SocialInvitation(player, npc, manager, origin, target, destination, notify, false, remote: true);
             Loader.ActiveCompanion = npc;
-            line = park ? "好啊，待会儿见！" : "好，我这就过来。";
+            line = meeting != null ? "好啊，待会儿见！" : "好，我这就过来。";
             Debug.Log("[ZSM] [手机] 同意远程邀约 NPC " + npc.cId + " · " + npc._currentScene.sceneID + " → " + target.sceneID);
             return true;
         }
 
-        internal static global::GameScene FindPhoneMeetingPlace(global::Player player, global::GameSceneManager manager)
+        internal static bool IsPhoneMeetingPlace(global::Player player, global::GameSceneManager manager, global::GameScene scene)
         {
-            if (player == null || manager == null) return null;
-            global::GameScene fallback = null;
-            foreach (global::GameScene scene in manager.publicPlaceList)
-            {
-                if (!IsDestination(scene, manager) || scene.privatePlace || !player.subInfo.sceneList.Contains(scene.sceneID)) continue;
-                if (SocialIdentity.Matches(scene.sceneName, "公园", "游园")) return scene;
-                if (fallback == null) fallback = scene;
-            }
-            return fallback;
+            return player != null && manager != null && IsDestination(scene, manager) &&
+                !scene.privatePlace && scene.sceneType != global::GameScene.SceneType.Home &&
+                (scene == manager.currentScene || player.subInfo.sceneList.Contains(scene.sceneID)) &&
+                (scene.gateway == null || scene.gateway.checkPermission(player));
+        }
+
+        internal static bool CanNpcMeetAt(global::Player player, global::Npc npc, global::GameSceneManager manager, global::GameScene place)
+        {
+            return CanEnterWithPlayer(player, npc, manager, npc._currentScene, place);
         }
 
         private static bool IsHomeVisit(SocialDestination destination)
@@ -7437,13 +7896,40 @@ namespace ZhongShengMod
             internal readonly global::Npc Npc;
             internal readonly float Favor;
             internal readonly bool Family;
-            internal readonly string Display;
+            internal readonly string Display, Name, Relation, Location;
+            internal readonly int Avatar;
+            internal bool Available;
             internal Contact(global::Npc npc, SocialIdentity relation, float favor, string scene)
             {
                 Npc = npc;
                 Family = relation.IsFamily;
                 Favor = favor;
-                Display = npc.Info.Name + "　" + relation.Label + "　好感 " + favor.ToString("0.00", CultureInfo.InvariantCulture) + "\n" + scene;
+                Name = npc.Info.Name;
+                Relation = relation.Label;
+                Location = scene;
+                int ageGroup = npc.Info.Age < 12 ? 0 : npc.Info.Age < 18 ? 1 : 2;
+                Avatar = ageGroup * 2 + (npc.Info.Gender ? 1 : 0);
+                Display = Name + "　" + Relation + "　好感 " + favor.ToString("0.00", CultureInfo.InvariantCulture) + "\n" + Location;
+                RefreshAvailability();
+            }
+
+            internal void RefreshAvailability()
+            {
+                Available = Npc != null && Npc._currentScene != null && NpcSocial.SocialBusyReason(Npc, allowOffscreen: true) == null;
+            }
+        }
+
+        internal sealed class Place
+        {
+            internal readonly global::GameScene Scene;
+            internal readonly string Name;
+            internal readonly bool Prominent;
+
+            internal Place(global::GameScene scene, string name)
+            {
+                Scene = scene;
+                Name = name;
+                Prominent = SocialIdentity.Matches(name, "西施湖", "纪念广场", "电影院", "公园", "游园");
             }
         }
 
@@ -7451,18 +7937,19 @@ namespace ZhongShengMod
         {
             internal readonly global::Npc Npc;
             internal readonly string Title, UnreadTitle, Detail;
-            internal readonly bool Invitation;
+            internal readonly Place Meeting;
+            internal bool Invitation { get { return Meeting != null; } }
             internal bool Unread, Resolved;
 
-            internal Message(global::Npc npc, string text, bool invitation)
+            internal Message(global::Npc npc, string text, Place meeting)
             {
                 Npc = npc;
-                Invitation = invitation;
-                Unread = invitation;
+                Meeting = meeting;
+                Unread = Invitation;
                 string name = npc == null ? "联系人" : npc.Info.Name;
                 global::GameTime time = global::GameWorld.Time;
                 string stamp = time == null ? "" : time.hour.ToString("00") + ":" + time.minute.ToString("00");
-                Title = name + "　" + stamp + (invitation ? "　邀约" : "　回复");
+                Title = name + "　" + stamp + (Invitation ? "　邀约" : "　回复");
                 UnreadTitle = "● " + Title;
                 Detail = name + "　" + stamp + "\n" + text;
             }
@@ -7470,9 +7957,9 @@ namespace ZhongShengMod
 
         internal readonly List<Contact> Contacts = new List<Contact>();
         internal readonly List<Message> Messages = new List<Message>(12);
+        internal readonly List<Place> MeetingPlaces = new List<Place>();
         internal global::Player Owner { get; private set; }
-        internal global::GameScene MeetingPlace { get; private set; }
-        internal string MeetingButton { get; private set; }
+        private global::GameScene _lastProposedPlace;
         private float _nextIncoming;
         private const int AllMessagesLimit = 12;
 
@@ -7490,8 +7977,8 @@ namespace ZhongShengMod
             Owner = owner;
             Contacts.Clear();
             Messages.Clear();
-            MeetingPlace = null;
-            MeetingButton = "去公共场所";
+            MeetingPlaces.Clear();
+            _lastProposedPlace = null;
             _nextIncoming = Time.unscaledTime + 25f;
         }
 
@@ -7532,11 +8019,27 @@ namespace ZhongShengMod
             return favor != 0 ? favor : a.Npc.cId.CompareTo(b.Npc.cId);
         }
 
-        internal void RefreshMeetingPlace()
+        internal void RefreshMeetingPlaces()
         {
+            MeetingPlaces.Clear();
             global::GameSceneManager manager = global::GameWorld.SceneManager;
-            MeetingPlace = SocialCompanionManager.FindPhoneMeetingPlace(Owner, manager);
-            MeetingButton = MeetingPlace == null ? "去公共场所" : "去" + manager.getSceneName(MeetingPlace);
+            if (Owner == null || manager == null) return;
+            foreach (global::GameScene scene in manager.sceneDict.Values)
+            {
+                if (!SocialCompanionManager.IsPhoneMeetingPlace(Owner, manager, scene)) continue;
+                string name = manager.getSceneName(scene);
+                if (string.IsNullOrEmpty(name)) name = scene.sceneName;
+                if (!string.IsNullOrEmpty(name)) MeetingPlaces.Add(new Place(scene, name));
+            }
+            MeetingPlaces.Sort(ComparePlaces);
+        }
+
+        private static int ComparePlaces(Place left, Place right)
+        {
+            int priority = right.Prominent.CompareTo(left.Prominent);
+            if (priority != 0) return priority;
+            int name = StringComparer.CurrentCulture.Compare(left.Name, right.Name);
+            return name == 0 ? left.Scene.sceneID.CompareTo(right.Scene.sceneID) : name;
         }
 
         internal void TickIncoming(float now)
@@ -7547,8 +8050,8 @@ namespace ZhongShengMod
             if (world == null || world.isGamePaused || world.gameAsideCount > 0 || world.system.player_changeSceneLock ||
                 world.eventManager.locked || UnityEngine.Random.value > .32f) return;
             global::GameSceneManager manager = global::GameWorld.SceneManager;
-            RefreshMeetingPlace();
-            if (MeetingPlace == null || global::GameWorld.CharacterManager == null) return;
+            RefreshMeetingPlaces();
+            if (MeetingPlaces.Count == 0 || global::GameWorld.CharacterManager == null) return;
             List<global::Npc> npcs = global::GameWorld.CharacterManager.npcList;
             if (npcs.Count == 0) return;
             int start = UnityEngine.Random.Range(0, npcs.Count);
@@ -7567,18 +8070,35 @@ namespace ZhongShengMod
             if (npc == null) return false;
             foreach (Message existing in Messages)
                 if (existing.Npc == npc && existing.Invitation) return false;
-            if (MeetingPlace == null) RefreshMeetingPlace();
-            if (MeetingPlace == null) return false;
-            string location = global::GameWorld.SceneManager.getSceneName(MeetingPlace);
-            Add(new Message(npc, npc.Info.Age < 12 ? "我想去" + location + "玩，你来不来？" :
-                "我想去" + location + "走走，有空一起吗？", true));
-            Debug.Log("[ZSM] [手机] 收到邀约 NPC " + npc.cId);
+            if (MeetingPlaces.Count == 0) RefreshMeetingPlaces();
+            Place meeting = SelectMeetingPlace(npc);
+            if (meeting == null) return false;
+            _lastProposedPlace = meeting.Scene;
+            Add(new Message(npc, npc.Info.Age < 12 ? "我想去" + meeting.Name + "玩，你来不来？" :
+                "我想去" + meeting.Name + "走走，有空一起吗？", meeting));
+            Debug.Log("[ZSM] [手机] 收到邀约 NPC " + npc.cId + " · " + meeting.Name);
             return true;
+        }
+
+        private Place SelectMeetingPlace(global::Npc npc)
+        {
+            global::GameSceneManager manager = global::GameWorld.SceneManager;
+            if (MeetingPlaces.Count == 0 || manager == null) return null;
+            int start = UnityEngine.Random.Range(0, MeetingPlaces.Count);
+            Place fallback = null;
+            for (int i = 0; i < MeetingPlaces.Count; i++)
+            {
+                Place place = MeetingPlaces[(start + i) % MeetingPlaces.Count];
+                if (!SocialCompanionManager.CanNpcMeetAt(Owner, npc, manager, place.Scene)) continue;
+                if (place.Scene != _lastProposedPlace && place.Scene != manager.currentScene) return place;
+                if (fallback == null || fallback.Scene == _lastProposedPlace) fallback = place;
+            }
+            return fallback;
         }
 
         internal void RecordReply(global::Npc npc, string text)
         {
-            Add(new Message(npc, text, false));
+            Add(new Message(npc, text, null));
         }
 
         private void Add(Message message)
