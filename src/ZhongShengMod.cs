@@ -19,6 +19,7 @@ namespace ZhongShengMod
 {
     public static class Loader
     {
+        public const string Version = "v0.1.1-alpha";
         private static ModHost _host;
         internal static global::Npc ActiveCompanion;
 
@@ -29,7 +30,7 @@ namespace ZhongShengMod
                 GameObject go = new GameObject("ZhongShengModHost");
                 UnityEngine.Object.DontDestroyOnLoad(go);
                 _host = go.AddComponent<ModHost>();
-                Debug.Log("[ZSM] Loader.Init ok");
+                Debug.Log("[ZSM] Loader.Init ok " + Version);
             }
             catch (Exception e) { Debug.Log("[ZSM] Init fail: " + e); }
         }
@@ -171,7 +172,7 @@ namespace ZhongShengMod
             _wideCloud = BuildCloudTexture(ComicPaper, Color.black, wide: true);
             Debug.Log("[ZSM] [对话] 头顶云朵已就绪");
             Debug.Log("[ZSM] Start targetFrameRate=" + Application.targetFrameRate +
-                " vSyncCount=" + QualitySettings.vSyncCount + " · NPC 主动社交 " + (NpcSocial.Enabled ? "开" : "关"));
+                " vSyncCount=" + QualitySettings.vSyncCount + " · NPC 生态聊天 " + (NpcSocial.Enabled ? "开" : "关") + " · 自动赠礼 关");
         }
 
         void OnApplicationFocus(bool focused)
@@ -352,6 +353,7 @@ namespace ZhongShengMod
             ValidateDialogue();
             TickFreeKeyboard();
             RefreshSocialLayout();
+            TickPhone();
             if (_deleteSlot != 0 && (!_open || _tab != 4 || _saves.Busy ||
                 Time.realtimeSinceStartup >= _deleteExpiresAt))
                 _deleteSlot = 0;
@@ -383,12 +385,18 @@ namespace ZhongShengMod
             }
             string saveNotice = _saves.Tick();
             if (saveNotice != null) Say("[存档] " + saveNotice);
+            bool socialUiBusy = _open || _phoneOpen || _dialogue != null || _aiSettingsOpen || _aiDiagnostic != null || _inputCommit != null;
             if (!_saves.Busy && _saves.ExitNotice == null)
-                _companions.Tick(this, _open || _dialogue != null || _aiSettingsOpen || _aiDiagnostic != null);
-            if (_saves.ExitNotice == null && _dialogue == null)
             {
-                try { NpcSocial.Tick(this, _open); } catch (Exception e) { Debug.Log("[ZSM] social " + e); }
+                _companions.Tick(this, socialUiBusy);
+                try { NpcSocial.Tick(this, socialUiBusy); } catch (Exception e) { Debug.Log("[ZSM] social " + e); }
             }
+        }
+
+        private void LateUpdate()
+        {
+            SocialCompanionManager.HideIdleSeatThinker();
+            _companions.UpdateThinker();
         }
 
         private static Rect GmButtonRect()
@@ -413,8 +421,10 @@ namespace ZhongShengMod
             if (_inputCommit != null || _aiDiagnostic != null || _saves.ExitNotice != null || GmButtonRect().Contains(point)) return true;
             if (_aiSettingsOpen) return WithShadow(AiSettingsRect()).Contains(point);
             if (_dialogue != null) return SocialContains(point);
+            if (_phoneOpen) return true;
             if (FadingCloudContains(point)) return true;
-            return _open && PanelRect().Contains(point);
+            if (_open) return PanelRect().Contains(point);
+            return PhoneEntriesContain(point);
         }
 
         internal bool BlocksPointer(int pointerId, Vector2 screenPoint)
@@ -566,7 +576,7 @@ namespace ZhongShengMod
 
         private void OpenSeatedNpc(global::Npc npc)
         {
-            if (_dialogue != null || _open || _aiSettingsOpen || _aiDiagnostic != null || _teleportTarget != null) return;
+            if (_dialogue != null || _open || _phoneOpen || _aiSettingsOpen || _aiDiagnostic != null || _teleportTarget != null) return;
             global::Player player = global::GameWorld.Player;
             global::GameSceneManager manager = global::GameWorld.SceneManager;
             if (!IsSeatedForChat(player) || !player.canDoAct || player.onChat || manager == null ||
@@ -694,6 +704,7 @@ namespace ZhongShengMod
             if (Btn(gm, "GM"))
             {
                 CloseDialogue();
+                _phoneOpen = false;
                 _aiSettingsOpen = false;
                 _open = !_open;
                 Say(_open ? "打开面板" : "关闭面板");
@@ -702,13 +713,19 @@ namespace ZhongShengMod
             if (_aiSettingsOpen) DrawAiSettings();
             else if (_dialogue != null) DrawDialogue(_dialogue);
             else if (_open) DrawPanel();
-            else if (_socialNotice && _msgT > 0f)
+            else if (_phoneOpen) DrawPhone();
+            else
             {
-                Rect notice = new Rect(24f, Screen.height - 114f, Mathf.Min(1200f, Screen.width - 48f), 50f);
-                GUI.color = new Color(0f, 0f, 0f, 0.85f);
-                GUI.DrawTexture(notice, Texture2D.whiteTexture);
-                GUI.color = Color.white;
-                GUI.Label(new Rect(notice.x + 12f, notice.y, notice.width - 24f, notice.height), _msg, _lbs);
+                DrawPhoneEntries();
+                DrawProactiveOffer();
+                if (_socialNotice && _msgT > 0f)
+                {
+                    Rect notice = new Rect(24f, Screen.height - 114f, Mathf.Min(1200f, Screen.width - 48f), 50f);
+                    GUI.color = new Color(0f, 0f, 0f, 0.85f);
+                    GUI.DrawTexture(notice, Texture2D.whiteTexture);
+                    GUI.color = Color.white;
+                    GUI.Label(new Rect(notice.x + 12f, notice.y, notice.width - 24f, notice.height), _msg, _lbs);
+                }
             }
             if (_dbg) DrawDiag();
             if (_showFps && Event.current.type == EventType.Repaint)
@@ -722,6 +739,352 @@ namespace ZhongShengMod
                 GUI.Label(counter, _fpsLabel, _btS);
                 GUI.color = old;
             }
+        }
+
+
+        private enum PhonePage { Contacts, Messages, Contact, Destinations, ReadMessage }
+        private readonly PhoneSocial _phone = new PhoneSocial();
+        private static readonly FieldInfo NativeActionMenus = typeof(global::GameUI_BaseAction_Main)
+            .GetField("s_currentUISet", BindingFlags.Static | BindingFlags.NonPublic);
+        private readonly Vector3[] _computerCorners = new Vector3[4];
+        private global::GameUI_BaseAction_Main _computerMenu;
+        private bool _phoneOpen, _phoneUnlocked, _forcePhoneUnlock;
+        private float _nextPhoneSample;
+        private int _phonePageIndex;
+        private PhonePage _phonePage;
+        private PhoneSocial.Contact _phoneContact;
+        private PhoneSocial.Message _phoneMessage;
+        private string _phoneStatus;
+        private const int PhonePageSize = 5;
+
+        private void TickPhone()
+        {
+            global::MainGame game = global::MainGame.instance;
+            global::Player player = game == null || !game.onGamePlayStage ? null : global::GameWorld.Player;
+            if (player != _phone.Owner)
+            {
+                _phone.Reset(player);
+                _phoneOpen = _phoneUnlocked = false;
+                _computerMenu = null;
+                _nextPhoneSample = 0f;
+            }
+            if (player == null || _saves.Busy || _saves.ExitNotice != null)
+            {
+                _phoneOpen = _phoneUnlocked = false;
+                _computerMenu = null;
+                return;
+            }
+            float now = Time.unscaledTime;
+            if (now < _nextPhoneSample) return;
+            _nextPhoneSample = now + .35f;
+            _phoneUnlocked = _forcePhoneUnlock || PhoneSocial.CanUse(player);
+            _computerMenu = null;
+            if (NativeActionMenus != null && !_open && !_phoneOpen && _dialogue == null &&
+                !_aiSettingsOpen && _aiDiagnostic == null)
+            {
+                var menus = NativeActionMenus.GetValue(null) as HashSet<global::GameUI_BaseAction_Main>;
+                if (menus != null)
+                {
+                    foreach (global::GameUI_BaseAction_Main menu in menus)
+                    {
+                        if (menu == null || !menu.isActiveAndEnabled || menu._goods == null) continue;
+                        global::Goods goods = menu._goods.obj;
+                        if (goods == null || goods.locatedScene != player.locatedScene ||
+                            !SocialIdentity.Matches(goods.uName.str, "电脑", "计算机", "computer")) continue;
+                        _computerMenu = menu;
+                        break;
+                    }
+                }
+            }
+            if (_phoneUnlocked && _teleportTarget == null && !_phoneOpen && !_open && _dialogue == null &&
+                !_aiSettingsOpen && _aiDiagnostic == null && _inputCommit == null)
+                _phone.TickIncoming(now);
+        }
+
+        private static float PhoneUnit()
+        {
+            return Mathf.Clamp(Screen.height / 1080f, .32f, 1.5f);
+        }
+
+        private static Rect HandsetButtonRect()
+        {
+            float u = PhoneUnit();
+            return new Rect(Screen.width - 502f * u, Screen.height - 110f * u, 74f * u, 88f * u);
+        }
+
+        private static Rect PhonePanelRect()
+        {
+            float u = PhoneUnit();
+            float width = Mathf.Min(Screen.width - 32f, 840f * u), height = Mathf.Min(Screen.height - 36f, 768f * u);
+            return new Rect(Mathf.Max(16f, Screen.width - width - 50f * u),
+                Mathf.Max(16f, Screen.height - height - 140f * u), width, height);
+        }
+
+        private bool TryComputerEntryRect(out Rect rect)
+        {
+            rect = default(Rect);
+            if (_computerMenu == null || !_computerMenu.isActiveAndEnabled || _computerMenu.rectTransform == null) return false;
+            RectTransform transform = _computerMenu.rectTransform;
+            transform.GetWorldCorners(_computerCorners);
+            Canvas canvas = transform.GetComponentInParent<Canvas>();
+            Camera camera = canvas != null && canvas.renderMode == RenderMode.ScreenSpaceOverlay ? null :
+                canvas != null && canvas.worldCamera != null ? canvas.worldCamera : Camera.main;
+            Vector2 lower = GuiPoint(RectTransformUtility.WorldToScreenPoint(camera, _computerCorners[0]));
+            Vector2 upper = GuiPoint(RectTransformUtility.WorldToScreenPoint(camera, _computerCorners[1]));
+            Vector2 right = GuiPoint(RectTransformUtility.WorldToScreenPoint(camera, _computerCorners[2]));
+            if (Mathf.Max(lower.x, right.x) < 0f || Mathf.Min(lower.x, right.x) > Screen.width ||
+                lower.y < 0f || upper.y > Screen.height) return false;
+            float u = PhoneUnit(), width = 208f * u, height = 58f * u;
+            float y = lower.y + 8f * u;
+            if (y + height > Screen.height * .85f) y = upper.y - height - 8f * u;
+            rect = new Rect(Mathf.Clamp(Mathf.Min(lower.x, right.x), 10f, Screen.width - width - 10f),
+                Mathf.Clamp(y, 10f, Screen.height - height - 10f), width, height);
+            return true;
+        }
+
+        private bool PhoneEntriesContain(Vector2 point)
+        {
+            Rect hit;
+            return (_phoneUnlocked && HandsetButtonRect().Contains(point)) ||
+                (TryComputerEntryRect(out hit) && hit.Contains(point)) ||
+                (TryProactiveOfferRect(out hit) && hit.Contains(point));
+        }
+
+        private bool OpenPhone(bool fromComputer)
+        {
+            if (_phone.Owner == null || _saves.Busy || _saves.ExitNotice != null || _teleportTarget != null ||
+                _inputCommit != null || (!fromComputer && !_phoneUnlocked)) return false;
+            if (fromComputer && _computerMenu != null) _computerMenu.Close();
+            _computerMenu = null;
+            _phoneOpen = true;
+            _phoneStatus = null;
+            _phonePage = PhonePage.Contacts;
+            _phonePageIndex = 0;
+            _phoneContact = null;
+            _phoneMessage = null;
+            NpcSocial.ConsumeOffer();
+            _phone.RefreshContacts();
+            _phone.RefreshMeetingPlace();
+            return true;
+        }
+
+        private void DrawPhoneEntries()
+        {
+            Rect computer;
+            bool hasComputer = TryComputerEntryRect(out computer);
+            if (!_phoneUnlocked && !hasComputer) return;
+            EnsureComicStyles();
+            if (hasComputer && ComicButton(computer, "发消息邀约")) OpenPhone(true);
+            if (!_phoneUnlocked) return;
+            Rect rect = HandsetButtonRect();
+            if (Event.current.type == EventType.Repaint)
+            {
+                ComicCard(rect, ComicPaper, true);
+                ComicCard(new Rect(rect.x + rect.width * .16f, rect.y + rect.height * .11f,
+                    rect.width * .68f, rect.height * .63f), Color.white);
+                DrawInk(new Rect(rect.center.x - rect.width * .14f, rect.y + rect.height * .83f,
+                    rect.width * .28f, rect.height * .045f), Color.black);
+                if (_phone.HasUnread)
+                {
+                    float dot = rect.width * .24f;
+                    Rect mark = new Rect(rect.xMax - dot * .75f, rect.y - dot * .28f, dot, dot);
+                    DrawInk(mark, new Color(.75f, .13f, .13f));
+                    DrawInk(new Rect(mark.x + dot * .2f, mark.y - dot * .14f, dot * .6f, dot * 1.28f), new Color(.75f, .13f, .13f));
+                }
+            }
+            if (Clicked(rect)) OpenPhone(false);
+        }
+
+        private static void DrawInk(Rect rect, Color ink)
+        {
+            Color previous = GUI.color;
+            GUI.color = ink;
+            GUI.DrawTexture(rect, Texture2D.whiteTexture);
+            GUI.color = previous;
+        }
+
+        private bool TryProactiveOfferRect(out Rect rect)
+        {
+            rect = default(Rect);
+            global::Npc npc = NpcSocial.OfferedNpc;
+            if (npc == null || !npc.isActiveAndEnabled || _phoneOpen) return false;
+            Camera camera = Camera.main;
+            if (camera == null) return false;
+            Vector2 head = ProjectHead(camera, npc.transform, new Vector2(-999f, -999f));
+            if (head.x < 0f || head.x > Screen.width || head.y < 0f || head.y > Screen.height) return false;
+            float u = PhoneUnit(), width = 146f * u, height = 76f * u;
+            rect = new Rect(Mathf.Clamp(head.x + 44f * u, 10f, Screen.width - width - 10f),
+                Mathf.Clamp(head.y + 10f * u, Screen.height * .18f, Screen.height * .78f - height), width, height);
+            return true;
+        }
+
+        private void DrawProactiveOffer()
+        {
+            Rect rect;
+            if (!TryProactiveOfferRect(out rect)) return;
+            EnsureComicStyles();
+            DrawCloud(rect, new CloudControl { Label = "聊聊", Highlight = true, FontScale = 1f }, 1f);
+            if (!Clicked(rect)) return;
+            global::Npc npc = NpcSocial.OfferedNpc;
+            if (npc != null) TryOpenDialogue(npc);
+        }
+
+        private void DrawPhone()
+        {
+            EnsureComicStyles();
+            Rect panel = PhonePanelRect();
+            if (_tapValid && !WithShadow(panel).Contains(_tapPos) && !_consumed)
+            {
+                _consumed = true;
+                _phoneOpen = false;
+                return;
+            }
+            ComicCard(panel, ComicPaper, true);
+            float u = PhoneUnit(), gap = 10f * u, pad = 18f * u, line = 55f * u;
+            float x = panel.x + pad, right = panel.xMax - pad, width = right - x, y = panel.y + pad;
+            Rect title = new Rect(x, y, width - 126f * u, line);
+            ComicCard(title, ComicGinger);
+            GUI.Label(title, "手机", _comicTitle);
+            if (ComicButton(new Rect(right - 116f * u, y, 116f * u, line), "关闭"))
+            {
+                _phoneOpen = false;
+                return;
+            }
+
+            y += line + gap;
+            float tab = (width - gap) * .5f;
+            bool inMessages = _phonePage == PhonePage.Messages || _phonePage == PhonePage.ReadMessage;
+            if (ComicButton(new Rect(x, y, tab, line), "联系人", selected: !inMessages))
+            {
+                _phone.RefreshContacts();
+                ShowPhonePage(PhonePage.Contacts);
+            }
+            if (ComicButton(new Rect(x + tab + gap, y, tab, line), _phone.HasUnread ? "消息 ●" : "消息", selected: inMessages))
+                ShowPhonePage(PhonePage.Messages);
+
+            y += line + gap;
+            if (_phonePage == PhonePage.Contacts || _phonePage == PhonePage.Messages)
+                DrawPhoneList(x, y, width, panel.yMax - y - pad, u, _phonePage == PhonePage.Messages);
+            else if (_phonePage == PhonePage.ReadMessage) DrawPhoneMessage(x, y, width, u);
+            else DrawPhoneContact(x, y, width, u);
+        }
+
+        private void ShowPhonePage(PhonePage page)
+        {
+            _phonePage = page;
+            _phonePageIndex = 0;
+            _phoneStatus = null;
+        }
+
+        private void DrawPhoneList(float x, float y, float width, float height, float u, bool messages)
+        {
+            int count = messages ? _phone.Messages.Count : _phone.Contacts.Count;
+            if (count == 0)
+            {
+                GUI.Label(new Rect(x + 10f * u, y, width, 60f * u), messages ? "还没有消息" : "还没有认识的联系人", _comicAnswer);
+                return;
+            }
+            float gap = 8f * u, foot = 52f * u, row = (height - foot - (PhonePageSize + 1) * gap) / PhonePageSize;
+            int pages = (count + PhonePageSize - 1) / PhonePageSize;
+            _phonePageIndex = Mathf.Clamp(_phonePageIndex, 0, pages - 1);
+            int first = _phonePageIndex * PhonePageSize;
+            for (int i = first; i < Math.Min(count, first + PhonePageSize); i++)
+            {
+                Rect cell = new Rect(x, y + (i - first) * (row + gap), width, row);
+                if (messages)
+                {
+                    PhoneSocial.Message message = _phone.Messages[i];
+                    if (ComicButton(cell, message.Unread ? message.UnreadTitle : message.Title, answer: true))
+                    {
+                        message.Unread = false;
+                        _phoneMessage = message;
+                        ShowPhonePage(PhonePage.ReadMessage);
+                        return;
+                    }
+                }
+                else if (ComicButton(cell, _phone.Contacts[i].Display, answer: true))
+                {
+                    _phoneContact = _phone.Contacts[i];
+                    ShowPhonePage(PhonePage.Contact);
+                    return;
+                }
+            }
+            if (pages <= 1) return;
+            float bottom = y + height - foot;
+            if (ComicButton(new Rect(x, bottom, 132f * u, foot), "上一页", _phonePageIndex > 0)) _phonePageIndex--;
+            if (ComicButton(new Rect(x + width - 132f * u, bottom, 132f * u, foot), "下一页", _phonePageIndex + 1 < pages)) _phonePageIndex++;
+        }
+
+        private void DrawPhoneContact(float x, float y, float width, float u)
+        {
+            PhoneSocial.Contact contact = _phoneContact;
+            if (contact == null) { ShowPhonePage(PhonePage.Contacts); return; }
+            Rect card = new Rect(x, y, width, 125f * u);
+            ComicCard(card, Color.white);
+            GUI.Label(card, contact.Display, _comicAnswer);
+            y = card.yMax + 11f * u;
+            float height = 65f * u, half = (width - 12f * u) * .5f;
+            if (_phonePage == PhonePage.Contact)
+            {
+                if (ComicButton(new Rect(x, y, width, height), "发消息邀约", contact.Npc != null, selected: true))
+                    ShowPhonePage(PhonePage.Destinations);
+                y += height + 10f * u;
+            }
+            else
+            {
+                global::Player player = _phone.Owner;
+                bool here = contact.Npc != null && contact.Npc._currentScene != player.locatedScene;
+                if (ComicButton(new Rect(x, y, half, height), "来我这里", here, selected: true)) SendPhoneInvitation(contact.Npc, false, null);
+                if (ComicButton(new Rect(x + width - half, y, half, height), _phone.MeetingButton, _phone.MeetingPlace != null))
+                    SendPhoneInvitation(contact.Npc, true, null);
+                y += height + 10f * u;
+            }
+            if (!string.IsNullOrEmpty(_phoneStatus))
+                GUI.Label(new Rect(x, y, width, 94f * u), _phoneStatus, _comicAnswer);
+        }
+
+        private void DrawPhoneMessage(float x, float y, float width, float u)
+        {
+            PhoneSocial.Message message = _phoneMessage;
+            if (message == null) { ShowPhonePage(PhonePage.Messages); return; }
+            Rect card = new Rect(x, y, width, 140f * u);
+            ComicCard(card, Color.white);
+            GUI.Label(card, message.Detail, _comicAnswer);
+            y = card.yMax + 11f * u;
+            if (message.Invitation && !message.Resolved && message.Npc != null)
+            {
+                float widthEach = (width - 12f * u) * .5f, height = 65f * u;
+                if (ComicButton(new Rect(x, y, widthEach, height), "同意赴约", selected: true))
+                    SendPhoneInvitation(message.Npc, true, message);
+                if (ComicButton(new Rect(x + width - widthEach, y, widthEach, height), "下次再说"))
+                {
+                    message.Resolved = true;
+                    _phoneStatus = "已回覆，下次有空再约。";
+                }
+                y += height + 10f * u;
+            }
+            if (!string.IsNullOrEmpty(_phoneStatus))
+                GUI.Label(new Rect(x, y, width, 94f * u), _phoneStatus, _comicAnswer);
+        }
+
+        private void SendPhoneInvitation(global::Npc npc, bool park, PhoneSocial.Message incoming)
+        {
+            if (_teleportTarget != null || _saves.Busy || _saves.ExitNotice != null)
+            {
+                _phoneStatus = "等场景切换完成再发消息。";
+                return;
+            }
+            SocialInvitation invitation;
+            string reply;
+            bool accepted = _companions.TryInviteRemote(_phone.Owner, npc, global::GameWorld.SceneManager,
+                park, CompanionNotice, out invitation, out reply);
+            _phoneStatus = reply;
+            if (incoming != null) incoming.Resolved = true;
+            _phone.RecordReply(npc, reply);
+            if (!accepted) return;
+            _phoneOpen = false;
+            CompanionNotice(reply);
+            LaunchInvitation(invitation, reply);
         }
 
         private void DrawDiag()
@@ -850,7 +1213,7 @@ namespace ZhongShengMod
 
         internal bool TryOpenDialogue(global::Npc npc, bool seatedTap = false)
         {
-            if (!isActiveAndEnabled || _saves.Busy ||
+            if (!isActiveAndEnabled || _phoneOpen || _saves.Busy ||
                 _inputCommit != null || _teleportTarget != null) return false;
             if (_aiSettingsOpen) return true;
             if (_dialogue != null) return true;
@@ -863,9 +1226,11 @@ namespace ZhongShengMod
             bool seated = IsSeatedForChat(player);
             if (player == null || !player.isActiveAndEnabled || player.onChat || !IsDialogueTarget(npc, scene) ||
                 npc.getDistance(player) > (seatedTap && seated ? SeatedTalkRange : StandingTalkRange)) return false;
+            bool invitedByNpc = NpcSocial.HasRecentOffer(player, scene, npc);
             string rejectBubble;
-            if (!CanStartSocial(npc, out rejectBubble))
+            if (!CanStartSocial(npc, out rejectBubble, invitedByNpc))
             {
+                if (invitedByNpc) NpcSocial.AcceptRecentOffer(npc);
                 try { npc.say(rejectBubble, 6); }
                 catch (Exception e) { Debug.LogWarning("[ZSM] [对话] 拒聊气泡 " + e.GetType().Name); }
                 return true;
@@ -875,6 +1240,11 @@ namespace ZhongShengMod
             DialogueContext context = CaptureDialogueContext(player, npc, scene);
             var session = new DialogueSession(player, npc, manager, scene, world.system, context,
                 _topicProvider.GetTopics(context), GetDialogueHistory(player, npc));
+            if (invitedByNpc)
+            {
+                NpcSocial.AcceptRecentOffer(npc);
+                _greeted.Add(npc.cId);
+            }
             session.Greeted = _greeted.Contains(npc.cId) || _companions.IsFollowingPlayer(npc);
             _open = false;
             _dragAttribute = null;
@@ -898,11 +1268,18 @@ namespace ZhongShengMod
                 CloseDialogue();
                 throw;
             }
-            Debug.Log("[ZSM] [对话] " + (seated ? "坐姿聊天" : "原生 Action_Chat → 云朵") + " NPC " + npc.cId + " 场景 " + scene.sceneID);
+            Debug.Log("[ZSM] [对话] " + (seated ? "坐姿聊天" : "原生 Action_Chat → 云朵") + " NPC " + npc.cId +
+                " 场景 " + scene.sceneID + (invitedByNpc ? " · 已接受 NPC 主动搭话" : ""));
             return true;
         }
 
-        private bool CanStartSocial(global::Npc npc, out string rejectBubble)
+        internal bool CanProactivelySpeak(global::Npc npc)
+        {
+            string ignored;
+            return CanStartSocial(npc, out ignored, invitedByNpc: true);
+        }
+
+        private bool CanStartSocial(global::Npc npc, out string rejectBubble, bool invitedByNpc = false)
         {
             global::Role.Action.IAction action = npc.actController == null ? null : npc.actController.currentAct;
             global::Role.Action.TaskAction task = npc.currentTaskAction;
@@ -926,6 +1303,7 @@ namespace ZhongShengMod
             else
             {
                 rejectBubble = null;
+                if (invitedByNpc) return true;
                 global::Player player = global::GameWorld.Player;
                 SocialIdentity identity = SocialIdentity.Resolve(player, npc);
                 if ((_dialogueAI.Settings != null && _dialogueAI.Settings.IgnoreRefusals) || identity.Direct ||
@@ -1017,6 +1395,9 @@ namespace ZhongShengMod
         {
             CloseDialogue();
             _companions.Reset();
+            NpcSocial.Reset();
+            _phoneOpen = false;
+            _phone.Reset(null);
         }
 
         void OnDestroy()
@@ -1029,7 +1410,11 @@ namespace ZhongShengMod
 
         void OnApplicationPause(bool paused)
         {
-            if (paused) CloseDialogue();
+            if (paused)
+            {
+                CloseDialogue();
+                _phoneOpen = false;
+            }
         }
 
         private void ValidateDialogue()
@@ -2190,7 +2575,7 @@ namespace ZhongShengMod
 
         private void LaunchInvitation(SocialInvitation invitation, string answer)
         {
-            SocialCompanionManager.Speak(invitation.Npc, answer, CompanionNotice, alwaysNotify: false);
+            if (!invitation.Remote) SocialCompanionManager.Speak(invitation.Npc, answer, CompanionNotice, alwaysNotify: false);
             if (invitation.Origin == invitation.Target)
             {
                 if (!_companions.Arrive(invitation)) CompanionNotice("对方临时有事，这次邀约先取消。");
@@ -3028,7 +3413,7 @@ namespace ZhongShengMod
             }
             HashSet<global::Npc> set = null;
             try { set = sc.currentNpcSet; } catch { }
-            if (BtnS(new Rect(px + pw - 270f, cy, 240f, 60f), "自动社交 " + (NpcSocial.Enabled ? "开" : "关"))) { NpcSocial.Enabled = !NpcSocial.Enabled; Say(NpcSocial.Enabled ? "NPC 主动社交已开启" : "NPC 主动社交已关闭"); }
+            if (BtnS(new Rect(px + pw - 270f, cy, 240f, 60f), "生态聊天 " + (NpcSocial.Enabled ? "开" : "关"))) NpcSocial.Enabled = !NpcSocial.Enabled;
 
             List<global::Npc> npcs = new List<global::Npc>();
             if (set != null)
@@ -3078,6 +3463,11 @@ namespace ZhongShengMod
             float button = (width - 72f) / 3f;
             float x = px + 24f;
             GUI.Label(new Rect(x, y, width - 48f, 49f), "社交测试", _ttl);
+            if (BtnS(new Rect(px + width - 294f, y, 270f, 44f), "手机强制解锁 " + (_forcePhoneUnlock ? "开" : "关")))
+            {
+                _forcePhoneUnlock = !_forcePhoneUnlock;
+                _phoneUnlocked = _forcePhoneUnlock || PhoneSocial.CanUse(player);
+            }
             if (BtnS(new Rect(x, y + 50f, button, 60f), "一键拉同场景NPC同行")) RunCompanionTest(player, scene, false);
             if (BtnS(new Rect(x + button + 12f, y + 50f, button, 60f), "一键邀约来家做客")) RunCompanionTest(player, scene, true);
             if (BtnS(new Rect(x + 2f * (button + 12f), y + 50f, button, 60f), "快进访客到期离开"))
@@ -3393,15 +3783,17 @@ namespace ZhongShengMod
     {
         internal static readonly PlayerPerception Empty = new PlayerPerception(false, false, false, "", "");
         internal readonly bool Appearance, Presence, Eloquence;
-        internal readonly string WealthDifference, Prompt;
+        internal readonly string WealthDifference, Prompt, MainSkill;
 
-        internal PlayerPerception(bool appearance, bool presence, bool eloquence, string wealthDifference, string prompt)
+        internal PlayerPerception(bool appearance, bool presence, bool eloquence, string wealthDifference, string prompt,
+            string mainSkill = "")
         {
             Appearance = appearance;
             Presence = presence;
             Eloquence = eloquence;
             WealthDifference = wealthDifference;
             Prompt = prompt;
+            MainSkill = mainSkill;
         }
     }
 
@@ -3444,7 +3836,8 @@ namespace ZhongShengMod
                 talents.Add(skill.skillName.text + "[" + global::Func.getEduRankDesc(skill.level) + "]");
             }
             if (talents.Count != 0) cues.Add("擅长 " + string.Join("、", talents.ToArray()));
-            return new PlayerPerception(appearance, presence, eloquence, wealth, string.Join("；", cues.ToArray()));
+            return new PlayerPerception(appearance, presence, eloquence, wealth, string.Join("；", cues.ToArray()),
+                learned.Count == 0 ? "" : learned[0].skillName.text);
         }
 
         private static bool Noticeable(global::AttributeMeanLevel attribute)
@@ -4141,9 +4534,17 @@ namespace ZhongShengMod
 
         internal string GenerateAmbientBubble(global::Npc speaker, global::Npc listener, int turn)
         {
-            if (speaker == null || listener == null) return string.Empty;
-            if ((turn & 1) == 0) return speaker.Info.Age < 12 ? "你刚才看见没？" : "等一下，我刚想起个事。";
-            return speaker.Info.Age < 12 ? "没看见，快说说！" : "说呗，我听着呢。";
+            bool young = speaker.Info.Age < 12;
+            bool outdoor = speaker._currentScene != null && speaker._currentScene.sceneType == global::GameScene.SceneType.PublicPlace;
+            switch (turn)
+            {
+                case 0: return outdoor ? "这儿比刚才热闹多了。" : young ? "嘿，你也在这儿呀！" : "正好碰见你，今天过得怎么样？";
+                case 1: return outdoor ? "是啊，好多人出来走走。" : young ? "嗯！我刚歇一会儿。" : "还行，刚好有点空。";
+                case 2: return outdoor ? "咱们就在这儿再站会儿吧。" : young ? "那我陪你待一会儿。" : "那就在这儿聊两句。";
+                case 3: return young ? "好呀，我正愁没人说话呢。" : "好啊，难得能歇一歇。";
+                case 4: return young ? "等会儿碰见你，再接着说！" : "我先走一步，回头聊。";
+                default: return "好，回头见！";
+            }
         }
 
         private static DialogueTheme Classify(string title)
@@ -5872,7 +6273,7 @@ namespace ZhongShengMod
         }
     }
     internal enum FollowPolicy { None, HugParent, PlayWithParent, PlayWithPeer, WalkTogether }
-    internal enum SocialDestination { NpcHome, PlayerHome, Park }
+    internal enum SocialDestination { NpcHome, PlayerHome, Park, Here }
     internal enum InvitationState { Traveling, Visiting, Finished, Canceled }
 
     internal sealed class SocialInvitation
@@ -5880,23 +6281,26 @@ namespace ZhongShengMod
         internal readonly global::Player Player;
         internal readonly global::Npc Npc;
         internal readonly global::GameSceneManager Manager;
-        internal readonly global::GameScene Origin, Target;
+        internal readonly global::GameScene Origin, Target, NpcOrigin;
         internal readonly SocialDestination Destination;
         internal readonly Action<string> Notify;
-        internal readonly bool Test;
+        internal readonly bool Test, Remote;
         internal InvitationState State = InvitationState.Traveling;
 
         internal SocialInvitation(global::Player player, global::Npc npc, global::GameSceneManager manager,
-            global::GameScene origin, global::GameScene target, SocialDestination destination, Action<string> notify, bool test)
+            global::GameScene origin, global::GameScene target, SocialDestination destination, Action<string> notify, bool test,
+            bool remote = false)
         {
             Player = player;
             Npc = npc;
             Manager = manager;
             Origin = origin;
             Target = target;
+            NpcOrigin = npc._currentScene;
             Destination = destination;
             Notify = notify;
             Test = test;
+            Remote = remote;
         }
     }
 
@@ -5962,9 +6366,11 @@ namespace ZhongShengMod
             internal Vector2 Destination;
             internal int FailedRoutes;
             internal global::Role.Action.IAction PlayerActivity, SharedAction;
+            internal global::Role.Action.IAction MirroredAction;
+            internal Sprite MirroredIcon;
             internal global::Goods PlayerPlatform;
             internal global::UserPlace SharedSeat;
-            internal bool Resting, PlayerSitting, ScenePending, SaidCompanionLine, TimerHeld;
+            internal bool Resting, PlayerSitting, ScenePending, SaidCompanionLine, TimerHeld, MirroringSeated;
 
             internal Companion(global::Player player, global::Npc npc, global::GameSceneManager manager,
                 global::GameScene scene, global::PathMovementController movement, Action<string> notify,
@@ -5989,6 +6395,17 @@ namespace ZhongShengMod
             internal float Distance;
             internal int Priority;
         }
+
+        private enum Activity { None, Reading, Playing, Watching, Eating }
+        private static readonly Sprite[] ActivityIcons = new Sprite[5];
+        private static readonly string[] ActivityGlyphs =
+        {
+            "",
+            "00000000/11100111/10011001/10111101/10011001/10111101/11100111/00000000",
+            "00000000/01111110/11000011/10100101/11100001/10101011/01011010/00000000",
+            "00000000/00100100/01111110/01000010/01000010/01000010/01111110/00100100",
+            "00000000/01000010/00100100/10000001/10000001/01000010/00111100/00011000"
+        };
 
         private Companion _current;
         private SocialInvitation _travel;
@@ -6206,10 +6623,13 @@ namespace ZhongShengMod
             }
             if (MoveToPlayer(follow.Player, follow.Npc, follow.Manager, scene))
             {
+                RestoreMirroredPose(follow);
                 follow.Scene = scene;
                 follow.ScenePending = follow.Resting = follow.PlayerSitting = false;
                 follow.SharedAction = null;
                 follow.SharedSeat = null;
+                follow.MirroredAction = null;
+                follow.MirroredIcon = null;
                 follow.FailedRoutes = 0;
                 follow.FailedSeats.Clear();
                 follow.SeekSeatAt = 0f;
@@ -6286,7 +6706,7 @@ namespace ZhongShengMod
             }
             bool visitorLeisure = follow.Visit != null && GuestVisitSession.VisitingHours(global::GameWorld.Time) &&
                 player.motionController != null && player.motionController.motionType == global::Role.MotionType.StandUp;
-            bool rest = sitting || IsLeisure(activity) || visitorLeisure;
+            bool rest = sitting || ActivityOf(activity) != Activity.None || IsLeisure(activity) || visitorLeisure;
             bool sameSeat = sitting && follow.PlayerSitting && platform == follow.PlayerPlatform;
             if (rest != follow.Resting || sitting != follow.PlayerSitting ||
                 (rest && (platform != follow.PlayerPlatform || (!sameSeat && activity != follow.PlayerActivity))))
@@ -6326,8 +6746,8 @@ namespace ZhongShengMod
             if (rest && now >= follow.SeekSeatAt && (sitting || (distance >= 0f && distance <= 3f)))
             {
                 follow.SeekSeatAt = now + 2.4f;
-                if (sitting && TryChooseSeat(follow, nearbyOnly: false)) return;
-                if (!sitting && (TryShareLeisure(follow) || TryChooseSeat(follow, nearbyOnly: true))) return;
+                if (sitting && TryChooseSeat(follow)) return;
+                if (!sitting && (TryShareLeisure(follow) || TryChooseSeat(follow))) return;
             }
 
             // An incidental leisure action can already be queued when the player starts following.
@@ -6337,20 +6757,18 @@ namespace ZhongShengMod
                 npc.leaveGoods();
             }
 
-            if (distance >= 0f && distance <= 1.55f)
+            Vector2 goal = rest ? ChooseStandingPosition(player, npc) : (Vector2)player.transform.position;
+            if (distance >= 0f && (rest
+                ? ((Vector2)npc.transform.position - npc.posOffset - goal).sqrMagnitude <= .38f * .38f
+                : distance <= 1.55f))
             {
                 HaltOwnRoute(follow);
                 follow.FailedRoutes = 0;
+                if (rest && npc.roleAnim != null) npc.roleAnim.setFlip(npc.transform.position.x > player.transform.position.x);
                 if (rest && !follow.SaidCompanionLine) SayCompanionLine(follow);
                 return;
             }
 
-            Vector2 goal = player.transform.position;
-            if (rest)
-            {
-                float side = npc.transform.position.x <= goal.x ? -1.2f : 1.2f;
-                goal.x += side;
-            }
             if (OwnsRoute(follow) && follow.Movement.state == global::PathMovementController.State.Move &&
                 (follow.Destination - goal).sqrMagnitude < .85f * .85f) return;
             follow.Destination = goal;
@@ -6368,6 +6786,121 @@ namespace ZhongShengMod
         private static bool IsSitting(global::Character actor)
         {
             return actor.motionController != null && actor.motionController.motionType == global::Role.MotionType.SitDown;
+        }
+
+        private static Vector2 ChooseStandingPosition(global::Player player, global::Npc npc)
+        {
+            Vector2 foot = (Vector2)player.transform.position - player.posOffset;
+            float side = npc.transform.position.x < foot.x ? -.8f : .8f;
+            Vector2 floor = foot;
+            for (int i = 0; i < 2; i++, side = -side)
+            {
+                Vector2 probe = new Vector2(foot.x + side, foot.y + .26f);
+                if (global::Map.instance.getVerticalLineIntersection(probe, ref floor) && Mathf.Abs(floor.y - foot.y) < .55f)
+                    return new Vector2(floor.x, floor.y + .02f);
+            }
+            return new Vector2(foot.x, foot.y + .02f);
+        }
+
+        internal static void HideIdleSeatThinker()
+        {
+            global::MainGame game = global::MainGame.instance;
+            if (game == null || !game.onGamePlayStage) return;
+            global::Player player = global::GameWorld.Player;
+            if (player == null || player.currentEnterGoods == null || !IsSitting(player)) return;
+            var action = player.actController == null ? null : player.actController.currentAct;
+            if (action == null || action.Type == global::Role.Action.ActionType.Virtual)
+                ClearThinker(player, null);
+        }
+
+        internal void UpdateThinker()
+        {
+            Companion follow = _current;
+            if (follow == null || !follow.Resting || follow.Npc == null || follow.Player == null || follow.ScenePending ||
+                follow.Manager.currentScene != follow.Scene || !follow.Npc.isActiveAndEnabled || follow.Npc.thinker == null) return;
+            if (follow.Movement.state == global::PathMovementController.State.Move || HasMandatoryDuty(follow.Npc)) return;
+            var action = follow.Player.actController == null ? null : follow.Player.actController.currentAct;
+            bool seated = IsSitting(follow.Npc);
+            if (!ReferenceEquals(follow.MirroredAction, action) || seated != follow.MirroringSeated)
+            {
+                RestoreMirroredPose(follow);
+                follow.MirroredAction = action;
+                follow.MirroringSeated = seated;
+                Activity kind = ActivityOf(action);
+                if (kind != Activity.None)
+                {
+                    var item = action.PlaceInfo == null ? null : action.PlaceInfo.itemGoods;
+                    follow.MirroredIcon = item == null ? action.Icon : item.uIcon;
+                    if (follow.MirroredIcon == null) follow.MirroredIcon = GetActivityIcon(kind);
+                    if (follow.Npc.roleAnim != null)
+                    {
+                        if (seated) follow.Npc.roleAnim.playSitAct(follow.SharedSeat == null || follow.SharedSeat.sitFront,
+                            follow.Npc.motionController.direction, skip: true);
+                        else follow.Npc.roleAnim.playIdle(isLeft: follow.Npc.transform.position.x > follow.Player.transform.position.x);
+                    }
+                    Debug.Log("[ZSM] [陪伴] 动作同步 " + kind + " NPC " + follow.Npc.cId);
+                }
+            }
+            global::Thinker thinker = follow.Npc.thinker;
+            if (follow.MirroredIcon != null)
+            {
+                if (thinker.thinkBox != null && thinker.thinkImage != null &&
+                    (!thinker.thinkBox.activeSelf || thinker.thinkImage.sprite != follow.MirroredIcon))
+                    follow.Npc.think(follow.MirroredIcon);
+            }
+            else if (action == null || action.Type == global::Role.Action.ActionType.Virtual ||
+                (thinker.thinkImage != null && thinker.thinkImage.sprite == null))
+                ClearThinker(follow.Npc, null);
+        }
+
+        private static void RestoreMirroredPose(Companion follow)
+        {
+            if (follow.MirroredIcon == null) return;
+            ClearThinker(follow.Npc, follow.MirroredIcon);
+            if (follow.MirroringSeated && IsSitting(follow.Npc) && follow.Npc.roleAnim != null)
+                follow.Npc.roleAnim.playSit(follow.SharedSeat == null || follow.SharedSeat.sitFront,
+                    follow.Npc.motionController.direction, skip: true);
+            follow.MirroredIcon = null;
+        }
+
+        private static void ClearThinker(global::Character actor, Sprite owned)
+        {
+            global::Thinker thinker = actor.thinker;
+            if (thinker == null || thinker.bkgBox == null) return;
+            if (thinker.thinkBox != null && thinker.thinkImage != null && thinker.thinkBox.activeSelf &&
+                (owned == null || thinker.thinkImage.sprite == owned)) thinker.closeThinkBox();
+            if (owned == null && thinker.targetThinkBox != null && thinker.targetThinkImage != null &&
+                thinker.targetThinkBox.activeSelf) thinker.closeTargetThinkBox();
+        }
+
+        private static Activity ActivityOf(global::Role.Action.IAction action)
+        {
+            if (action == null || action.Type == global::Role.Action.ActionType.Virtual || action.PlaceInfo == null) return Activity.None;
+            global::ItemGoods item = action.PlaceInfo.itemGoods;
+            if (item != null && item.classId == 1) return Activity.Eating;
+            string label = item == null ? (action.Name == null ? "" : action.Name.key) : item.uName.str;
+            if (SocialIdentity.Matches(label, "吃饭", "用餐", "吃早餐", "吃午餐", "吃晚餐")) return Activity.Eating;
+            if (SocialIdentity.Matches(label, "书", "小说", "漫画", "杂志", "课本", "教程", "阅读")) return Activity.Reading;
+            if (SocialIdentity.Matches(label, "电视", "节目", "电影", "看表演")) return Activity.Watching;
+            if (SocialIdentity.Matches(label, "玩", "游戏", "棋", "拼图", "牌", "音乐", "练琴")) return Activity.Playing;
+            return Activity.None;
+        }
+
+        private static Sprite GetActivityIcon(Activity activity)
+        {
+            int index = (int)activity;
+            if (ActivityIcons[index] != null) return ActivityIcons[index];
+            const int size = 32;
+            var texture = new Texture2D(size, size, TextureFormat.RGBA32, false);
+            texture.filterMode = FilterMode.Point;
+            var pixels = new Color32[size * size];
+            string[] glyph = ActivityGlyphs[index].Split('/');
+            for (int y = 0; y < 24; y++)
+                for (int x = 0; x < 24; x++)
+                    if (glyph[7 - y / 3][x / 3] == '1') pixels[(y + 4) * size + x + 4] = new Color32(28, 26, 22, 255);
+            texture.SetPixels32(pixels);
+            texture.Apply(false, true);
+            return ActivityIcons[index] = Sprite.Create(texture, new Rect(0f, 0f, size, size), new Vector2(.5f, .5f));
         }
 
         private static bool IsLeisure(global::Role.Action.IAction action)
@@ -6392,6 +6925,8 @@ namespace ZhongShengMod
 
         private static void ReleaseSharedAction(Companion follow)
         {
+            RestoreMirroredPose(follow);
+            follow.MirroredAction = null;
             if (IsUsingSharedAction(follow))
             {
                 follow.Npc.clearAllAct(global::Role.Action.ActionEndType.CharacterBreak);
@@ -6401,7 +6936,12 @@ namespace ZhongShengMod
             follow.SharedSeat = null;
         }
 
-        private static bool TryChooseSeat(Companion follow, bool nearbyOnly)
+        private static bool IsNearbySeat(Vector2 delta)
+        {
+            return Mathf.Abs(delta.y) < 1.2f && Mathf.Abs(delta.x) <= 4.5f;
+        }
+
+        private static bool TryChooseSeat(Companion follow)
         {
             global::Npc npc = follow.Npc;
             Vector2 playerFeet = (Vector2)follow.Player.transform.position - follow.Player.posOffset;
@@ -6415,11 +6955,10 @@ namespace ZhongShengMod
                     if (seat == null || seat.user != null || seat.bookList.Count != 0 ||
                         !seat.motions.Contains(global::Role.MotionType.SitDown) || follow.FailedSeats.Contains(seat)) continue;
                     Vector2 delta = (Vector2)goods.transform.position + seat.enterPos - playerFeet;
-                    bool sameFloor = Mathf.Abs(delta.y) <= 1.15f;
-                    if (nearbyOnly && (!sameFloor || delta.sqrMagnitude > 4f * 4f)) continue;
+                    if (!IsNearbySeat(delta)) continue;
                     bool sameType = follow.PlayerPlatform != null && goods.classID == follow.PlayerPlatform.classID;
                     seats.Add(new SeatCandidate { Goods = goods, Place = seat, Distance = delta.sqrMagnitude,
-                        Priority = (sameFloor ? 0 : 2) + (sameType ? 0 : 1) });
+                        Priority = sameType ? 0 : 1 });
                 }
             }
             seats.Sort(CompareSeats);
@@ -6735,10 +7274,76 @@ namespace ZhongShengMod
             return true;
         }
 
+        internal bool TryInviteRemote(global::Player player, global::Npc npc, global::GameSceneManager manager,
+            bool park, Action<string> notify, out SocialInvitation invite, out string line)
+        {
+            invite = null;
+            line = "我现在走不开，咱们改天再约。";
+            if (!SameWorld(player, manager) || npc == null || _travel != null || _departing != null ||
+                (_current != null && _current.Visit != null) || npc._currentScene == null) return false;
+            global::GameScene origin = manager.currentScene;
+            if (origin == null || origin.sceneID <= 1 || !origin.gameObject.activeInHierarchy) return false;
+            if (npc._currentScene == origin && !park)
+            {
+                line = "我就在附近，见面说吧。";
+                return false;
+            }
+            string busy = NpcSocial.SocialBusyReason(npc, allowOffscreen: true);
+            if (busy != null || NpcSocial.IsEngaged(npc))
+            {
+                line = busy == "正在休息" ? "我准备休息了，明天再约吧。" :
+                    busy == "正在上课" || busy == "正在上班或上课" ? "我还在上课或工作，忙完再找你。" :
+                    "我手头还有事，晚点再约吧。";
+                return false;
+            }
+            global::GameScene target = park ? FindPhoneMeetingPlace(player, manager) : origin;
+            if (target == null || !CanEnterWithPlayer(player, npc, manager, npc._currentScene, target))
+            {
+                line = "我现在进不去那里，换个地方吧。";
+                return false;
+            }
+            global::GameScene playerHome = player.Info.Family == null ? null : player.Info.Family.home;
+            global::GameScene npcHome = npc.Info.Family == null ? null : npc.Info.Family.home;
+            SocialDestination destination = park ? SocialDestination.Park :
+                IsInHome(target, playerHome) ? SocialDestination.PlayerHome :
+                IsInHome(target, npcHome) ? SocialDestination.NpcHome : SocialDestination.Here;
+            if (IsHomeVisit(destination) && !GuestVisitSession.VisitingHours(global::GameWorld.Time))
+            {
+                line = "白天再来坐坐吧。";
+                return false;
+            }
+            End(null);
+            _travel = invite = new SocialInvitation(player, npc, manager, origin, target, destination, notify, false, remote: true);
+            Loader.ActiveCompanion = npc;
+            line = park ? "好啊，待会儿见！" : "好，我这就过来。";
+            Debug.Log("[ZSM] [手机] 同意远程邀约 NPC " + npc.cId + " · " + npc._currentScene.sceneID + " → " + target.sceneID);
+            return true;
+        }
+
+        internal static global::GameScene FindPhoneMeetingPlace(global::Player player, global::GameSceneManager manager)
+        {
+            if (player == null || manager == null) return null;
+            global::GameScene fallback = null;
+            foreach (global::GameScene scene in manager.publicPlaceList)
+            {
+                if (!IsDestination(scene, manager) || scene.privatePlace || !player.subInfo.sceneList.Contains(scene.sceneID)) continue;
+                if (SocialIdentity.Matches(scene.sceneName, "公园", "游园")) return scene;
+                if (fallback == null) fallback = scene;
+            }
+            return fallback;
+        }
+
+        private static bool IsHomeVisit(SocialDestination destination)
+        {
+            return destination == SocialDestination.NpcHome || destination == SocialDestination.PlayerHome;
+        }
+
         internal bool CanDepart(SocialInvitation visit)
         {
-            return visit != null && visit == _travel && visit.State == InvitationState.Traveling &&
-                SameScene(visit.Player, visit.Npc, visit.Manager, visit.Origin) && CanJoin(visit.Npc);
+            if (visit == null || visit != _travel || visit.State != InvitationState.Traveling) return false;
+            if (!visit.Remote) return SameScene(visit.Player, visit.Npc, visit.Manager, visit.Origin) && CanJoin(visit.Npc);
+            return SameWorld(visit.Player, visit.Manager) && visit.Manager.currentScene == visit.Origin &&
+                visit.Npc != null && visit.Npc._currentScene != null && NpcSocial.SocialBusyReason(visit.Npc, allowOffscreen: true) == null;
         }
 
         internal bool Arrive(SocialInvitation visit)
@@ -6750,8 +7355,9 @@ namespace ZhongShengMod
                     visit.Manager == null || visit.Manager != global::GameWorld.SceneManager ||
                     visit.Manager.currentScene != visit.Target || HasMandatoryDuty(visit.Npc)) return false;
                 global::Npc npc = visit.Npc;
-                bool homeVisit = visit.Destination != SocialDestination.Park;
+                bool homeVisit = IsHomeVisit(visit.Destination);
                 global::GameTime clock = global::GameWorld.Time;
+                if (visit.Remote && NpcSocial.SocialBusyReason(npc, allowOffscreen: true) != null) return false;
                 if (homeVisit && !visit.Test && !GuestVisitSession.VisitingHours(clock)) return false;
                 if (!MoveToPlayer(visit.Player, npc, visit.Manager, visit.Target) || !CanJoin(npc)) return false;
                 GuestVisitSession guest = homeVisit ? new GuestVisitSession(visit, ResolveGuestReturn(visit), clock) : null;
@@ -6774,8 +7380,8 @@ namespace ZhongShengMod
                     CancelTravel(visit);
                     try
                     {
-                        if (visit.Npc != null && visit.Npc._currentScene == visit.Target && visit.Origin != visit.Target &&
-                            !HasMandatoryDuty(visit.Npc)) visit.Npc.setCurrentScene(visit.Origin, true);
+                        if (visit.Npc != null && visit.Npc._currentScene == visit.Target && visit.NpcOrigin != null &&
+                            visit.NpcOrigin != visit.Target && !HasMandatoryDuty(visit.Npc)) visit.Npc.setCurrentScene(visit.NpcOrigin, true);
                     }
                     catch (Exception error) { Debug.LogWarning("[ZSM] [邀约] 恢复 NPC 位置 " + error.Message); }
                 }
@@ -6823,6 +7429,165 @@ namespace ZhongShengMod
         }
     }
 
+
+    internal sealed class PhoneSocial
+    {
+        internal sealed class Contact
+        {
+            internal readonly global::Npc Npc;
+            internal readonly float Favor;
+            internal readonly bool Family;
+            internal readonly string Display;
+            internal Contact(global::Npc npc, SocialIdentity relation, float favor, string scene)
+            {
+                Npc = npc;
+                Family = relation.IsFamily;
+                Favor = favor;
+                Display = npc.Info.Name + "　" + relation.Label + "　好感 " + favor.ToString("0.00", CultureInfo.InvariantCulture) + "\n" + scene;
+            }
+        }
+
+        internal sealed class Message
+        {
+            internal readonly global::Npc Npc;
+            internal readonly string Title, UnreadTitle, Detail;
+            internal readonly bool Invitation;
+            internal bool Unread, Resolved;
+
+            internal Message(global::Npc npc, string text, bool invitation)
+            {
+                Npc = npc;
+                Invitation = invitation;
+                Unread = invitation;
+                string name = npc == null ? "联系人" : npc.Info.Name;
+                global::GameTime time = global::GameWorld.Time;
+                string stamp = time == null ? "" : time.hour.ToString("00") + ":" + time.minute.ToString("00");
+                Title = name + "　" + stamp + (invitation ? "　邀约" : "　回复");
+                UnreadTitle = "● " + Title;
+                Detail = name + "　" + stamp + "\n" + text;
+            }
+        }
+
+        internal readonly List<Contact> Contacts = new List<Contact>();
+        internal readonly List<Message> Messages = new List<Message>(12);
+        internal global::Player Owner { get; private set; }
+        internal global::GameScene MeetingPlace { get; private set; }
+        internal string MeetingButton { get; private set; }
+        private float _nextIncoming;
+        private const int AllMessagesLimit = 12;
+
+        internal bool HasUnread
+        {
+            get
+            {
+                foreach (Message message in Messages) if (message.Unread) return true;
+                return false;
+            }
+        }
+
+        internal void Reset(global::Player owner)
+        {
+            Owner = owner;
+            Contacts.Clear();
+            Messages.Clear();
+            MeetingPlace = null;
+            MeetingButton = "去公共场所";
+            _nextIncoming = Time.unscaledTime + 25f;
+        }
+
+        internal static bool CanUse(global::Player player)
+        {
+            if (player == null) return false;
+            if (player.Info.Age >= 8) return true;
+            if (player.goodsPack == null) return false;
+            foreach (global::ItemGoods item in player.goodsPack.itemList)
+                if (item != null && SocialIdentity.Matches(item.uName.str, "电子", "通讯", "通信", "电话", "手机", "对讲机", "平板", "掌机", "笔记本电脑"))
+                    return true;
+            return false;
+        }
+
+        internal void RefreshContacts()
+        {
+            Contacts.Clear();
+            var world = global::GameWorldManager.instance;
+            if (Owner == null || world == null || global::GameWorld.CharacterManager == null) return;
+            global::GameSceneManager manager = global::GameWorld.SceneManager;
+            foreach (global::Npc npc in global::GameWorld.CharacterManager.npcList)
+            {
+                if (npc == null || npc.Info == null || npc._currentScene == null) continue;
+                var relationship = SocialIdentity.Resolve(Owner, npc);
+                float favor = Owner.Info.Interpersonal.getFavorValue(npc);
+                if (!relationship.IsFamily && favor < 1f && Owner.Info.Interpersonal.getKnownValue(npc) <= 0f) continue;
+                string location = manager.getSceneName(npc._currentScene);
+                Contacts.Add(new Contact(npc, relationship, favor, string.IsNullOrEmpty(location) ? npc._currentScene.sceneName : location));
+            }
+            Contacts.Sort(CompareContacts);
+        }
+
+        private static int CompareContacts(Contact a, Contact b)
+        {
+            int family = b.Family.CompareTo(a.Family);
+            if (family != 0) return family;
+            int favor = b.Favor.CompareTo(a.Favor);
+            return favor != 0 ? favor : a.Npc.cId.CompareTo(b.Npc.cId);
+        }
+
+        internal void RefreshMeetingPlace()
+        {
+            global::GameSceneManager manager = global::GameWorld.SceneManager;
+            MeetingPlace = SocialCompanionManager.FindPhoneMeetingPlace(Owner, manager);
+            MeetingButton = MeetingPlace == null ? "去公共场所" : "去" + manager.getSceneName(MeetingPlace);
+        }
+
+        internal void TickIncoming(float now)
+        {
+            if (Owner == null || now < _nextIncoming) return;
+            _nextIncoming = now + 37f;
+            global::GameWorldManager world = global::GameWorldManager.instance;
+            if (world == null || world.isGamePaused || world.gameAsideCount > 0 || world.system.player_changeSceneLock ||
+                world.eventManager.locked || UnityEngine.Random.value > .32f) return;
+            global::GameSceneManager manager = global::GameWorld.SceneManager;
+            RefreshMeetingPlace();
+            if (MeetingPlace == null || global::GameWorld.CharacterManager == null) return;
+            List<global::Npc> npcs = global::GameWorld.CharacterManager.npcList;
+            if (npcs.Count == 0) return;
+            int start = UnityEngine.Random.Range(0, npcs.Count);
+            for (int i = 0; i < npcs.Count; i++)
+            {
+                global::Npc npc = npcs[(start + i) % npcs.Count];
+                if (npc == null || npc._currentScene == null || npc._currentScene == manager.currentScene ||
+                    Owner.Info.Interpersonal.getFavorValue(npc) < 3f || NpcSocial.IsEngaged(npc) ||
+                    NpcSocial.SocialBusyReason(npc, allowOffscreen: true) != null) continue;
+                if (ReceiveInvitation(npc)) break;
+            }
+        }
+
+        internal bool ReceiveInvitation(global::Npc npc)
+        {
+            if (npc == null) return false;
+            foreach (Message existing in Messages)
+                if (existing.Npc == npc && existing.Invitation) return false;
+            if (MeetingPlace == null) RefreshMeetingPlace();
+            if (MeetingPlace == null) return false;
+            string location = global::GameWorld.SceneManager.getSceneName(MeetingPlace);
+            Add(new Message(npc, npc.Info.Age < 12 ? "我想去" + location + "玩，你来不来？" :
+                "我想去" + location + "走走，有空一起吗？", true));
+            Debug.Log("[ZSM] [手机] 收到邀约 NPC " + npc.cId);
+            return true;
+        }
+
+        internal void RecordReply(global::Npc npc, string text)
+        {
+            Add(new Message(npc, text, false));
+        }
+
+        private void Add(Message message)
+        {
+            if (Messages.Count == AllMessagesLimit) Messages.RemoveAt(Messages.Count - 1);
+            Messages.Insert(0, message);
+        }
+    }
+
     public static class NpcSocial
     {
         public enum InteractionKind { Approach, Chat, Gift }
@@ -6850,7 +7615,7 @@ namespace ZhongShengMod
             }
         }
 
-        public static bool Enabled = false;
+        public static bool Enabled = true;
         private const float CloseFavor = 4f;
         private const float ApproachTimeout = 15f;
         private const float ApproachLeisureDelay = 1200f;
@@ -6858,11 +7623,8 @@ namespace ZhongShengMod
         private static readonly FieldInfo RandomActionTimer = typeof(global::Npc).GetField("m_randomActTimer", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly Dictionary<int, float> CooldownUntil = new Dictionary<int, float>();
         private static readonly List<int> ExpiredCooldowns = new List<int>();
-        private static readonly string[] Greet = { "今天天气不错呢", "你也在呀", "最近还好吗？", "好巧，在这儿碰见你了。", "今天过得怎么样？", "改天有空再聊呀。" };
         private static readonly string[] Friendly = { "我正想找你说说话呢。", "你今天过得怎么样？", "有空的话，陪我聊一会儿吧。", "刚才还在想你会不会来。", "这几天有什么好玩的事吗？", "你慢慢说，我听着呢。" };
         private static readonly string[] GiftLines = { "这个送给你。", "看到这个就想起你了，给你。", "我给你留了一份，拿着吧。" };
-        private static readonly string[] Cold = { "别靠这么近。", "我想一个人待会儿。", "让一下，我先走了。" };
-        private static float _nextScan;
         private static Interaction _testRequest;
         private static Interaction _approach;
 
@@ -6873,110 +7635,443 @@ namespace ZhongShengMod
             return true;
         }
 
-        public static void Tick(ModHost host, bool panelOpen)
+        private static readonly FieldInfo SceneChoiceTimer = typeof(global::Npc)
+            .GetField("_changeSceneTimer", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo SocialRoute = typeof(global::Character)
+            .GetField("m_moveEndEvent", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly RuleDialogueProvider AmbientLines = new RuleDialogueProvider();
+        private static readonly List<global::Npc> Available = new List<global::Npc>(20);
+        private static global::Player _socialOwner;
+        private static global::GameScene _socialScene;
+        private static float _nextAmbient, _nextProactive, _nextSocialStep;
+        private static TalkPair _ambient;
+        private static TalkHold _proactive;
+        private static global::Npc _offered;
+        private static float _offerUntil;
+        private static global::Npc _recentSpeaker;
+        private static float _recentOfferUntil;
+        private static string _proactiveLine;
+
+        private sealed class TalkHold
         {
-            TickNpcToPlayerProactive(host, panelOpen);
-        }
+            internal readonly global::Npc Npc;
+            internal readonly global::PathMovementController Movement;
+            internal readonly global::Character.moveEvent Route = delegate { };
+            private readonly float _randomTimer;
+            private readonly int _sceneTimer;
+            private readonly bool _heldRandom, _heldScene;
 
-        internal static void TickNpcToNpcAmbient()
-        {
-            // Ambient NPC conversations are reserved for the next phase.
-        }
-
-        internal static void TickNpcToPlayerProactive(ModHost host, bool panelOpen)
-        {
-            float now = Time.unscaledTime;
-            Interaction request = _testRequest ?? _approach;
-            if (request == null && (!Enabled || panelOpen || now < _nextScan)) return;
-            _nextScan = now + 1f;
-
-            global::GameWorldManager world = global::GameWorldManager.instance;
-            global::Player player = global::GameWorld.Player;
-            global::GameSceneManager sceneManager = global::GameWorld.SceneManager;
-            global::GameScene scene = sceneManager == null ? null : sceneManager.currentScene;
-            string blocked = null;
-            if (world == null || player == null || !player.isActiveAndEnabled || scene == null || !global::MainGame.instance.onGamePlayStage)
-                blocked = "请进入生活场景";
-            else if (world.isGamePaused || world.gameAsideCount > 0)
-                blocked = "游戏时间已暂停或正在播放事件";
-
-            if (request != null)
+            internal TalkHold(global::Npc npc)
             {
-                _testRequest = null;
-                if (!request.Test && !Enabled) { _approach = null; return; }
-                if (blocked == null && (request.Player != player || request.Scene != scene))
-                    blocked = "玩家或场景已切换";
-                if (blocked == null && host.IsCompanion(request.Npc)) blocked = "NPC 正在同行";
-                if (blocked == null) blocked = NpcBlocker(scene, request.Npc);
-                if (blocked == null && player.Info.Interpersonal.getFavorValue(request.Npc) < CloseFavor)
-                    blocked = "请先把该 NPC 设为「推心置腹」或「莫逆之交」";
-
-                if (blocked != null)
+                Npc = npc;
+                Movement = npc.GetComponent<global::PathMovementController>();
+                if (RandomActionTimer != null)
                 {
-                    if (_approach != null) FailApproach(request, host, now, blocked);
-                    else host.ReportSocial(NameOf(request.Npc) + " " + blocked, request.Test);
-                    return;
+                    _randomTimer = (float)RandomActionTimer.GetValue(npc);
+                    _heldRandom = _randomTimer < ApproachLeisureDelay;
+                    if (_heldRandom) RandomActionTimer.SetValue(npc, ApproachLeisureDelay);
                 }
-
-                float talk = Mathf.Max(0.1f, world.system.characterTalkDist);
-                try
+                if (SceneChoiceTimer != null)
                 {
-                    if (_approach != null) WatchApproach(request, host, now, talk);
-                    else StartInteraction(request, host, now, talk);
+                    _sceneTimer = (int)SceneChoiceTimer.GetValue(npc);
+                    _heldScene = _sceneTimer < 180;
+                    if (_heldScene) SceneChoiceTimer.SetValue(npc, 180);
                 }
-                catch (Exception e)
-                {
-                    FailApproach(request, host, now, "互动中断（" + e.GetType().Name + "）");
-                    Debug.Log("[ZSM] social " + e);
-                }
-                return;
             }
 
-            if (blocked == null) Scan(player, scene, host, now, Mathf.Max(0.1f, world.system.characterTalkDist));
+            internal void HaltOwnWalk()
+            {
+                if (Npc == null || SocialRoute == null || !ReferenceEquals(SocialRoute.GetValue(Npc), Route)) return;
+                SocialRoute.SetValue(Npc, null);
+                if (Movement != null && Movement.state == global::PathMovementController.State.Move) Npc.halt();
+            }
+
+            internal void Release()
+            {
+                if (Npc == null) return;
+                HaltOwnWalk();
+                if (_heldRandom && (float)RandomActionTimer.GetValue(Npc) >= ApproachLeisureDelay - 30f)
+                    RandomActionTimer.SetValue(Npc, _randomTimer);
+                if (_heldScene && (int)SceneChoiceTimer.GetValue(Npc) >= 150)
+                    SceneChoiceTimer.SetValue(Npc, _sceneTimer);
+            }
         }
 
-        private static void Scan(global::Player player, global::GameScene scene, ModHost host, float now, float talk)
+        private sealed class TalkPair
+        {
+            internal readonly TalkHold First, Other;
+            internal readonly int Lines;
+            internal float Next, ArriveBy;
+            internal int Spoken;
+
+            internal TalkPair(TalkHold first, TalkHold other, float now)
+            {
+                First = first;
+                Other = other;
+                Lines = UnityEngine.Random.value < .55f ? 4 : 6;
+                ArriveBy = now + 9f;
+                Next = now;
+            }
+        }
+
+        public static void Tick(ModHost host, bool panelOpen)
+        {
+            float now = Time.unscaledTime;
+            bool testing = _testRequest != null || _approach != null;
+            if (testing) TickLegacyTest(host, now);
+            if (now < _nextSocialStep) return;
+            _nextSocialStep = now + .18f;
+            global::MainGame game = global::MainGame.instance;
+            global::GameWorldManager world = global::GameWorldManager.instance;
+            global::Player player = game == null || !game.onGamePlayStage ? null : global::GameWorld.Player;
+            global::GameScene scene = player == null ? null : player.locatedScene;
+            if (player != _socialOwner || scene != _socialScene)
+            {
+                FinishAmbient(now, false, null);
+                FinishProactive();
+                _recentSpeaker = null;
+                if (player != _socialOwner) CooldownUntil.Clear();
+                _socialOwner = player;
+                _socialScene = scene;
+                _nextAmbient = now + 6f;
+                _nextProactive = now + 12f;
+            }
+            if (!Enabled || testing || world == null || player == null || !player.isActiveAndEnabled ||
+                scene == null || scene.sceneID <= 1 || world.isGamePaused || world.gameAsideCount > 0 ||
+                world.system.player_changeSceneLock || world.eventManager.locked)
+            {
+                FinishAmbient(now, false, null);
+                FinishProactive();
+                return;
+            }
+            TickNpcToNpcAmbient(scene, now);
+            TickNpcToPlayerProactive(host, player, scene, panelOpen, now);
+        }
+
+        internal static void Reset()
+        {
+            FinishAmbient(Time.unscaledTime, false, null);
+            FinishProactive();
+            _socialOwner = null;
+            _socialScene = null;
+            _recentSpeaker = null;
+            _testRequest = null;
+            _approach = null;
+            CooldownUntil.Clear();
+        }
+
+        internal static global::Npc OfferedNpc
+        {
+            get { return _offered != null && Time.unscaledTime < _offerUntil ? _offered : null; }
+        }
+
+        internal static void ConsumeOffer()
+        {
+            _offered = null;
+            _offerUntil = 0f;
+        }
+
+        internal static bool HasRecentOffer(global::Player player, global::GameScene scene, global::Npc npc)
+        {
+            return npc != null && npc == _recentSpeaker && player == _socialOwner && scene == _socialScene &&
+                Time.unscaledTime < _recentOfferUntil;
+        }
+
+        internal static void AcceptRecentOffer(global::Npc npc)
+        {
+            if (npc == _recentSpeaker) _recentSpeaker = null;
+            if (npc == _offered) ConsumeOffer();
+        }
+
+        internal static bool IsEngaged(global::Npc npc)
+        {
+            return (_ambient != null && (_ambient.First.Npc == npc || _ambient.Other.Npc == npc)) ||
+                (_proactive != null && _proactive.Npc == npc) || OfferedNpc == npc ||
+                (_approach != null && _approach.Npc == npc);
+        }
+
+        private static void TickNpcToNpcAmbient(global::GameScene scene, float now)
+        {
+            if (_ambient != null)
+            {
+                TalkPair pair = _ambient;
+                global::Npc left = pair.First.Npc, right = pair.Other.Npc;
+                if (!AvailableInScene(left, scene) || !AvailableInScene(right, scene))
+                {
+                    global::Npc busy = left != null && SocialCompanionManager.HasMandatoryDuty(left) ? left :
+                        right != null && SocialCompanionManager.HasMandatoryDuty(right) ? right : null;
+                    FinishAmbient(now, pair.Spoken >= 2, busy);
+                    return;
+                }
+                if (now < pair.Next) return;
+                float distance = left.getDistance(right);
+                if (distance < 0f || distance > 1.5f)
+                {
+                    if (pair.Spoken != 0 || now >= pair.ArriveBy || !Walking(pair.First.Movement))
+                        FinishAmbient(now, false, null);
+                    return;
+                }
+                pair.First.HaltOwnWalk();
+                if (pair.Spoken >= pair.Lines)
+                {
+                    FinishAmbient(now, true, null);
+                    return;
+                }
+                bool first = (pair.Spoken & 1) == 0;
+                global::Npc speaker = first ? left : right;
+                global::Npc listener = first ? right : left;
+                if (speaker.roleAnim != null) speaker.roleAnim.setFlip(speaker.transform.position.x > listener.transform.position.x);
+                string line = AmbientLines.GenerateAmbientBubble(speaker, listener, pair.Spoken);
+                speaker.say(line, 6);
+                pair.Next = now + 2.1f;
+                pair.Spoken++;
+                return;
+            }
+            if (now < _nextAmbient) return;
+            _nextAmbient = now + 12f;
+            SelectIdle(scene, now, Available);
+            float nearest = 6.5f;
+            global::Npc lead = null, partner = null;
+            for (int i = 0; i < Available.Count; i++)
+            {
+                global::Npc first = Available[i];
+                for (int j = i + 1; j < Available.Count; j++)
+                {
+                    global::Npc other = Available[j];
+                    if (Mathf.Abs(first.transform.position.y - other.transform.position.y) >= 1.2f) continue;
+                    if (first.Info.Interpersonal.getFavorValue(other) < -.5f) continue;
+                    float distance = first.getDistance(other);
+                    if (distance < 0f || distance >= nearest) continue;
+                    if (distance > 1.5f && first.currentEnterGoods != null && other.currentEnterGoods != null) continue;
+                    nearest = distance;
+                    lead = first.currentEnterGoods == null ? first : other;
+                    partner = first == lead ? other : first;
+                }
+            }
+            if (lead == null) return;
+            if (!StartAmbient(lead, partner, now))
+            {
+                CooldownUntil[lead.GetInstanceID()] = now + 16f;
+                return;
+            }
+        }
+
+        private static bool StartAmbient(global::Npc lead, global::Npc partner, float now)
+        {
+            var first = new TalkHold(lead);
+            var other = new TalkHold(partner);
+            if (!WalkIntoTalkRange(first, partner))
+            {
+                first.Release();
+                other.Release();
+                return false;
+            }
+            _ambient = new TalkPair(first, other, now);
+            Debug.Log("[ZSM] [NPC互聊] 开始 " + lead.cId + " / " + partner.cId);
+            return true;
+        }
+
+        private static void FinishAmbient(float now, bool settle, global::Npc busy)
+        {
+            TalkPair pair = _ambient;
+            if (pair == null) return;
+            _ambient = null;
+            pair.First.Release();
+            pair.Other.Release();
+            global::Npc a = pair.First.Npc, b = pair.Other.Npc;
+            if (a != null) CooldownUntil[a.GetInstanceID()] = now + 65f;
+            if (b != null) CooldownUntil[b.GetInstanceID()] = now + 65f;
+            if (busy != null && busy.isActiveAndEnabled) busy.say("我得过去忙了，回头再聊。", 6);
+            if (settle && a != null && b != null)
+            {
+                a.Info.Interpersonal.addFavorValue(b, pair.Spoken >= 4 ? .025f : .01f, true, false);
+                Debug.Log("[ZSM] [NPC互聊] 已结算 " + a.cId + " / " + b.cId + " · " + pair.Spoken + " 句");
+            }
+        }
+
+        private static void TickNpcToPlayerProactive(ModHost host, global::Player player, global::GameScene scene, bool panelOpen, float now)
+        {
+            if (panelOpen || !PlayerAvailable(player))
+            {
+                FinishProactive();
+                return;
+            }
+            if (_offered != null)
+            {
+                if (now >= _offerUntil || !AvailableInScene(_offered, scene) || _offered.getDistance(player) > 1.5f)
+                    ConsumeOffer();
+                return;
+            }
+            if (_proactive != null)
+            {
+                global::Npc npc = _proactive.Npc;
+                if (!AvailableInScene(npc, scene) || !host.CanProactivelySpeak(npc) || now >= _offerUntil)
+                {
+                    FinishProactive();
+                    return;
+                }
+                float distance = npc.getDistance(player);
+                if (distance < 0f || distance > 1.5f) return;
+                _proactive.Release();
+                _proactive = null;
+                if (npc.roleAnim != null) npc.roleAnim.setFlip(npc.transform.position.x > player.transform.position.x);
+                if (!npc.say(_proactiveLine, 6)) return;
+                _offered = npc;
+                _offerUntil = now + 13f;
+                _recentSpeaker = npc;
+                _recentOfferUntil = now + 22f;
+                Debug.Log("[ZSM] [NPC搭话] 到达　NPC " + npc.cId + " · 场景 " + scene.sceneID);
+                return;
+            }
+            if (now < _nextProactive) return;
+            _nextProactive = now + 18f;
+            SelectIdle(scene, now, Available);
+            foreach (global::Npc npc in Available)
+            {
+                float favor = player.Info.Interpersonal.getFavorValue(npc);
+                float distance = npc.getDistance(player);
+                if (favor < 0f || distance < 0f || distance > 6.5f ||
+                    (distance > 1.5f && npc.currentEnterGoods != null)) continue;
+                SocialIdentity identity = SocialIdentity.Resolve(player, npc);
+                PlayerPerception perception = PlayerPerceptionAnalyzer.Analyze(player.Info, npc.Info, identity);
+                bool interesting = perception.Appearance || perception.Presence || perception.Eloquence || perception.MainSkill.Length > 0;
+                if ((!identity.IsFamily && favor < 2f && !interesting) || !host.CanProactivelySpeak(npc)) continue;
+                string line = ProactiveLine(npc, identity, perception);
+                if (StartProactive(npc, player, now, line)) return;
+            }
+        }
+
+        private static bool StartProactive(global::Npc npc, global::Player player, float now, string line)
+        {
+            var speaker = new TalkHold(npc);
+            if (!WalkIntoTalkRange(speaker, player))
+            {
+                speaker.Release();
+                CooldownUntil[npc.GetInstanceID()] = now + 16f;
+                return false;
+            }
+            _proactive = speaker;
+            _proactiveLine = line;
+            _offerUntil = now + 9f;
+            CooldownUntil[npc.GetInstanceID()] = now + 120f;
+            return true;
+        }
+
+        private static void FinishProactive()
+        {
+            if (_proactive != null)
+            {
+                _proactive.Release();
+                _proactive = null;
+            }
+            ConsumeOffer();
+        }
+
+        private static string ProactiveLine(global::Npc npc, SocialIdentity identity, PlayerPerception perception)
+        {
+            bool child = npc.Info.Age < 12;
+            if (!string.IsNullOrEmpty(perception.MainSkill))
+                return child ? "听说你很会" + perception.MainSkill + "？教教我呗！" : "你对" + perception.MainSkill + "挺在行吧？有件事想请教你。";
+            if (perception.Appearance || perception.Presence) return child ? "你今天看起来真精神，来聊两句？" : "一眼就看到你了。最近怎么样？";
+            if (perception.Eloquence) return "跟你说话挺有意思的。现在有空吗？";
+            if (identity.IsFamily) return "来，过来跟我说说今天有什么好玩的。";
+            return child ? "嘿，正好！我想跟你说个事。" : "正好碰见你，有空说两句吗？";
+        }
+
+        private static bool PlayerAvailable(global::Player player)
+        {
+            return player.canDoAct && !player.onChat && player.motionController != null &&
+                (player.motionController.motionType == global::Role.MotionType.StandUp ||
+                 player.motionController.motionType == global::Role.MotionType.SitDown) &&
+                IdleAction(player.actController == null ? null : player.actController.currentAct) &&
+                IdleAction(player.targetAct) && IdleAction(player.immediatelyAct) &&
+                !Walking(player.GetComponent<global::PathMovementController>());
+        }
+
+        private static bool IdleAction(global::Role.Action.IAction act)
+        {
+            return act == null || (act.Type == global::Role.Action.ActionType.Virtual && act.dutyData == null);
+        }
+
+        private static bool Walking(global::PathMovementController movement)
+        {
+            return movement != null && movement.state == global::PathMovementController.State.Move;
+        }
+
+        private static bool AvailableInScene(global::Npc npc, global::GameScene scene)
+        {
+            return npc != null && npc._currentScene == scene && npc != Loader.ActiveCompanion &&
+                scene.currentNpcSet.Contains(npc) && IsNpcAvailableForSocial(npc);
+        }
+
+        private static void SelectIdle(global::GameScene scene, float now, List<global::Npc> result)
         {
             ExpiredCooldowns.Clear();
             foreach (KeyValuePair<int, float> entry in CooldownUntil)
                 if (entry.Value <= now) ExpiredCooldowns.Add(entry.Key);
             foreach (int id in ExpiredCooldowns) CooldownUntil.Remove(id);
-
+            result.Clear();
             foreach (global::Npc npc in scene.currentNpcSet)
             {
-                if (npc == null || host.IsCompanion(npc) || CooldownUntil.ContainsKey(npc.GetInstanceID()) || NpcBlocker(scene, npc) != null) continue;
-                float favor = player.Info.Interpersonal.getFavorValue(npc);
-                float distance = player.getDistance(npc);
-                if (distance < 0f) continue;
-                if (favor >= CloseFavor)
-                {
-                    if (distance > talk && ApproachBlocker(npc, npc.GetComponent<global::PathMovementController>()) != null) continue;
-                    InteractionKind kind = UnityEngine.Random.Range(0, 100) < 40 ? InteractionKind.Gift : InteractionKind.Chat;
-                    StartInteraction(new Interaction(player, scene, npc, kind, false), host, now, talk);
-                    return;
-                }
-                if (distance > talk * 1.5f) continue;
-                if (favor >= 2f)
-                {
-                    CooldownUntil[npc.GetInstanceID()] = now + 80f;
-                    Speak(npc, Greet, host, false);
-                    return;
-                }
-                if (favor <= -2f)
-                {
-                    CooldownUntil[npc.GetInstanceID()] = now + 60f;
-                    Speak(npc, Cold, host, false);
-                    global::PathMovementController movement = npc.GetComponent<global::PathMovementController>();
-                    if (movement != null && movement.state != global::PathMovementController.State.Move && npc.currentEnterGoods == null)
-                    {
-                        Vector2 origin = npc.transform.position;
-                        Vector2 away = origin - (Vector2)player.transform.position;
-                        if (away.sqrMagnitude > 0.001f) npc.moveTo(origin + away.normalized * 3f, null, true);
-                    }
-                    return;
-                }
+                if (result.Count >= 20) break;
+                if (!AvailableInScene(npc, scene) || IsEngaged(npc) || CooldownUntil.ContainsKey(npc.GetInstanceID()) ||
+                    !IdleAction(CurrentAction(npc)) || !IdleAction(npc.targetAct) || !IdleAction(npc.immediatelyAct) ||
+                    Walking(npc.GetComponent<global::PathMovementController>())) continue;
+                result.Add(npc);
             }
         }
+
+        private static bool WalkIntoTalkRange(TalkHold actor, global::Character other)
+        {
+            float distance = actor.Npc.getDistance(other);
+            if (distance >= 0f && distance <= 1.5f) return true;
+            if (actor.Movement == null || !actor.Npc.canDoAct || actor.Npc.currentEnterGoods != null ||
+                Mathf.Abs(actor.Npc.transform.position.y - other.transform.position.y) >= 1.2f) return false;
+            Vector2 feet = (Vector2)other.transform.position - other.posOffset;
+            float side = actor.Npc.transform.position.x < feet.x ? -1f : 1f;
+            Vector2 target = new Vector2(feet.x + side, feet.y + .28f);
+            Vector2 path = feet;
+            if (!global::Map.instance.getVerticalLineIntersection(target, ref path) || Mathf.Abs(path.y - feet.y) >= .55f)
+                return false;
+            target = new Vector2(path.x, path.y + .02f);
+            return actor.Npc.moveTo(target, actor.Route, false) >= 0;
+        }
+
+        private static void TickLegacyTest(ModHost host, float now)
+        {
+            Interaction request = _testRequest ?? _approach;
+            if (request == null) return;
+            _testRequest = null;
+            global::MainGame game = global::MainGame.instance;
+            global::GameWorldManager world = global::GameWorldManager.instance;
+            global::Player player = game == null || !game.onGamePlayStage ? null : global::GameWorld.Player;
+            global::GameScene scene = player == null ? null : player.locatedScene;
+            string blocked = world == null || player == null || scene == null ? "请进入生活场景" :
+                world.isGamePaused || world.gameAsideCount > 0 ? "游戏时间已暂停或正在播放事件" :
+                request.Player != player || request.Scene != scene ? "玩家或场景已切换" :
+                host.IsCompanion(request.Npc) ? "NPC 正在同行" : NpcBlocker(scene, request.Npc);
+            if (blocked == null && player.Info.Interpersonal.getFavorValue(request.Npc) < CloseFavor)
+                blocked = "请先把该 NPC 设为「推心置腹」或「莫逆之交」";
+            if (blocked != null)
+            {
+                if (_approach != null) FailApproach(request, host, now, blocked);
+                else host.ReportSocial(NameOf(request.Npc) + " " + blocked, request.Test);
+                return;
+            }
+
+            float talk = Mathf.Max(0.1f, world.system.characterTalkDist);
+            try
+            {
+                if (_approach != null) WatchApproach(request, host, now, talk);
+                else StartInteraction(request, host, now, talk);
+            }
+            catch (Exception e)
+            {
+                FailApproach(request, host, now, "互动中断（" + e.GetType().Name + "）");
+                Debug.Log("[ZSM] social " + e);
+            }
+        }
+
 
         private static string NpcBlocker(global::GameScene scene, global::Npc npc)
         {
@@ -6990,9 +8085,9 @@ namespace ZhongShengMod
             return SocialBusyReason(npc) == null;
         }
 
-        internal static string SocialBusyReason(global::Npc npc, bool ownConversation = false)
+        internal static string SocialBusyReason(global::Npc npc, bool ownConversation = false, bool allowOffscreen = false)
         {
-            if (npc == null || !npc.isActiveAndEnabled) return "NPC 当前不在场";
+            if (npc == null || (!allowOffscreen && !npc.isActiveAndEnabled)) return "NPC 当前不在场";
             if (npc.onChat || npc.chatTarget != null || (!ownConversation && Loader.HasDialogueWith(npc))) return "正在聊天";
             if (npc.checkOnHardDutyWork()) return "正在上班或上课";
             global::Role.Action.TaskAction task = npc.currentTaskAction;
@@ -7008,6 +8103,9 @@ namespace ZhongShengMod
             }
             global::Role.Action.IAction action = CurrentAction(npc);
             global::Role.Action.IAction target = npc.targetAct ?? npc.immediatelyAct;
+            if ((action != null && action.Type == global::Role.Action.ActionType.Sleep) ||
+                (npc.motionController != null && npc.motionController.motionType == global::Role.MotionType.SitSleep)) return "正在休息";
+            if (action != null && action.Type == global::Role.Action.ActionType.Lesson) return "正在上课";
             if (action != null && action.Type == global::Role.Action.ActionType.Item && action.PlaceInfo != null &&
                 action.PlaceInfo.itemGoods != null && action.PlaceInfo.itemGoods.classId == 1) return "正在用餐";
             if (target != null && target.Type == global::Role.Action.ActionType.Gate) return "正在换场景";

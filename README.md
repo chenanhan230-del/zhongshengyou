@@ -1,4 +1,4 @@
-# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.0-alpha
+# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.1-alpha
 
 > 纯原创玩法扩展，以托管 DLL 形式在玩家**自有的合法本地环境**（游戏 v1.1.26）中加载。
 > An original gameplay extension loaded as a managed DLL into the player's **own legally obtained local copy** of the game (v1.1.26).
@@ -16,9 +16,10 @@
 | 功能 | 说明 |
 | --- | --- |
 | **120 FPS 解锁** | 关闭 vSync 并锁定 120 帧；同时按调用点特征定向旁路系统动态帧率休眠（MIUI `libmigui` 的 `doDynamicFps`），避免系统把帧率压回 60。校验失败即放弃，不动系统库。 |
-| **原生云朵社交** | NPC 主动搭话、发起闲聊、闲逛行为，全部走游戏原生 Action 流程与原生菜单，不是悬浮窗外挂式菜单。 |
+| **原生云朵社交** | NPC 可互相走近聊天，也会在主角空闲时搭话。接下 NPC 主动发出的邀请即可开始聊，自动赠礼关闭。 |
 | **AI 对话** | 任何 **OpenAI 兼容**端点都能接：本地 llama.cpp / Ollama / vLLM，或云端服务。默认 `http://127.0.0.1:8081/v1`，默认模型 `qwen4-35b`。**默认 API Key 为空字符串**，首次使用请自行在游戏内配置面板填写。 |
-| **跨场景同行与邀约** | 可以把 NPC 带出当前场景一起走，也可以约到指定地点；同行期间保护 NPC 不被原生空闲调度抢走。 |
+| **跨场景同行与邀约** | 可跨场景同行，陪坐只找同层近处的空座，读书、玩耍、看电视和用餐会同步表现。 |
+| **随身手机** | 满 8 岁或带有通讯电子物品时解锁。可查看联系人位置、收发邀约、请亲友过来或约到公共场所。原版电脑动作菜单也有入口。 |
 | **多存档管理** | 多槽位暂存、读取、删除与清理，不影响原生存档格式。 |
 
 ### 安装（需要自己的合法游戏环境）
@@ -68,9 +69,10 @@ A gameplay extension for **The Lives** (众生游). The release contains exactly
 ### Features
 
 - **120 FPS unlock** — vSync off, frame cap at 120, plus a call-site-verified bypass of the system's dynamic frame-rate sleep (MIUI `doDynamicFps` in `libmigui`) so the OS does not throttle back to 60. If the signature check fails, it backs off and leaves the system library untouched.
-- **Native cloud social layer** — NPCs start conversations, small talk and idle roaming through the game's own action pipeline and native menus, not an overlay cheat menu.
+- **Native cloud social layer** — idle NPCs chat with each other or approach an idle player. Accepting their offer starts a conversation. Automatic gifts are disabled.
 - **AI dialogue** — works with any **OpenAI-compatible** endpoint: local llama.cpp / Ollama / vLLM, or a cloud service. Default base `http://127.0.0.1:8081/v1`, default model `qwen4-35b`. The **default API key is an empty string** — set your own in the in-game settings panel on first use.
-- **Cross-scene companionship & invitations** — bring an NPC along into other scenes or arrange to meet at a location; while held, the NPC is protected from the native idle scheduler.
+- **Cross-scene companionship & invitations** — talk and sit together nearby, with mirroring for reading, play, watching TV, or meals.
+- **Handset** — unlocks at age 8 or with a matching electronic item. Browse contacts, invite visitors, or accept invitations to public places. Computer furniture offers another entry point.
 - **Multi-slot save management** — save, load, delete and prune scratch slots without touching the vanilla save format.
 
 ### Install (bring your own legitimate game copy)
