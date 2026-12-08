@@ -23,6 +23,33 @@ var NEED = ['mono_domain_get', 'mono_domain_assembly_open', 'mono_assembly_get_i
   'mono_class_from_name', 'mono_class_get_method_from_name', 'mono_compile_method',
   'mono_runtime_invoke', 'mono_thread_attach', 'mono_domain_assembly_foreach', 'mono_image_get_name'];
 
+function invokeFurniture() {
+  var path = '/data/local/tmp/zs_furniture_cs.dll';
+  try {
+    var file;
+    try { file = new File(path, 'rb'); } catch (_) { return; }
+    file.close();
+    var assembly = new NativeFunction(FN['mono_domain_assembly_open'], 'pointer', ['pointer', 'pointer'])(
+      DOMAIN, Memory.allocUtf8String(path));
+    if (assembly.isNull()) throw new Error('无法打开家具程序集');
+    var image = new NativeFunction(FN['mono_assembly_get_image'], 'pointer', ['pointer'])(assembly);
+    var type = new NativeFunction(FN['mono_class_from_name'], 'pointer', ['pointer', 'pointer', 'pointer'])(
+      image, Memory.allocUtf8String('ZhongShengFurniture'), Memory.allocUtf8String('Loader'));
+    if (type.isNull()) throw new Error('家具 Loader 类不存在');
+    var init = new NativeFunction(FN['mono_class_get_method_from_name'], 'pointer', ['pointer', 'pointer', 'int'])(
+      type, Memory.allocUtf8String('Init'), 0);
+    if (init.isNull()) throw new Error('家具 Loader.Init 不存在');
+    var exception = Memory.alloc(Process.pointerSize);
+    exception.writePointer(ptr(0));
+    new NativeFunction(FN['mono_runtime_invoke'], 'pointer', ['pointer', 'pointer', 'pointer', 'pointer'])(
+      init, ptr(0), ptr(0), exception);
+    if (!exception.readPointer().isNull()) throw new Error('家具初始化抛出托管异常');
+    L('[furniture] ZhongShengFurniture.Loader.Init ok');
+  } catch (e) {
+    L('[furniture] ' + e);
+  }
+}
+
 function invokeMod(gameImage) {
   try {
     var asm = new NativeFunction(FN['mono_domain_assembly_open'], 'pointer', ['pointer', 'pointer'])(
@@ -259,6 +286,7 @@ function tryMod() {
       modState = 2;
       try { new NativeFunction(FN['mono_thread_attach'], 'pointer', ['pointer'])(DOMAIN); } catch (e) { }
       invokeMod(img);
+      invokeFurniture();
     }
   });
 }

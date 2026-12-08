@@ -18,8 +18,8 @@ git switch -c release/v0.1.1
 
 ## 1. 改源码
 
-1. 编辑 `src/ZhongShengMod.cs`。
-2. **同步版本号**：源码内的版本常量、`README.md` 顶部标题、本文末尾的版本表三处必须一致。
+1. 编辑要更新的插件源码（`src/ZhongShengMod.cs` 或 `src/ZhongShengFurniture.cs`）。
+2. 发布新版本时，同步源码内的版本常量、`README.md` 顶部标题及本文末尾的版本表。
 3. 只做玩法 / 帧率 / 交互层改动。任何与在线身份校验、安全检测、联网鉴权相关的东西都不属于本仓库（见 `CONTRIBUTING.md`）。
 
 ## 2. 重编
@@ -31,6 +31,8 @@ mkdir -p "$BUILD"
 
 # .NET Framework 编译器（路径按本机安装调整）
 csc.exe /target:library /out:"$BUILD/ZhongShengMod.dll" src/ZhongShengMod.cs
+# 家具插件单独编译，加入本地的游戏及 Unity 程序集引用，包含 UnityEngine.AudioModule.dll
+csc.exe /target:library /out:"$BUILD/ZhongShengFurniture.dll" src/ZhongShengFurniture.cs
 ```
 
 编译后立刻做一次冒烟验证：把 DLL 推到设备、跑加载脚本、确认 `Loader.Init` 与 Hook 安装成功（详见仓库外部的测试清单）。
@@ -40,7 +42,9 @@ csc.exe /target:library /out:"$BUILD/ZhongShengMod.dll" src/ZhongShengMod.cs
 ## 3. 更新发布物
 
 ```bash
+# 只复制本次重编的插件
 cp "$BUILD/ZhongShengMod.dll" dist/ZhongShengMod.dll
+cp "$BUILD/ZhongShengFurniture.dll" dist/ZhongShengFurniture.dll
 # 加载脚本有改动时同步
 cp <新脚本> scripts/patch.js
 cp <新脚本> scripts/launch.sh
@@ -48,14 +52,14 @@ cp <新脚本> scripts/launch.sh
 
 ## 4. 生成 SHA256SUMS.txt
 
-校验清单固定覆盖四个文件、按此顺序、格式为 `<hash>  <path>`（两个空格）：
+校验清单覆盖两份 DLL、两份加载脚本和两份源码。每行格式为 `<hash>  <path>`，中间留两个空格。
 
 ```bash
 cd release-github-alpha   # 仓库根
-sha256sum dist/ZhongShengMod.dll scripts/patch.js scripts/launch.sh src/ZhongShengMod.cs > SHA256SUMS.txt
+sha256sum dist/ZhongShengMod.dll dist/ZhongShengFurniture.dll scripts/patch.js scripts/launch.sh src/ZhongShengMod.cs src/ZhongShengFurniture.cs > SHA256SUMS.txt
 ```
 
-写完后当场自校验，必须四行全 OK：
+写完后运行自校验，确认六项全部通过。
 
 ```bash
 sha256sum -c SHA256SUMS.txt
