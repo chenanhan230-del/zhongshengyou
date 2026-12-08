@@ -70,14 +70,51 @@ function invokeMod(gameImage) {
     else {
       L('[ok] ZhongShengMod.Loader.Init() 执行完毕 ret=' + ret);
       installNpcChatHook(gameImage, klass);
-      installCompanionLeisureHooks(gameImage, klass);
+      installGiftHook(gameImage, klass);
+      installSocialLeisureHooks(gameImage, klass);
     }
   } catch (e) {
     L('[!] invokeMod 异常: ' + e);
   }
 }
 
-function installCompanionLeisureHooks(gameImage, loaderClass) {
+function installGiftHook(gameImage, loaderClass) {
+  try {
+    var mono = getMod('libmonobdwgc-2.0.so');
+    var unbox = new NativeFunction(mono.getExportByName('mono_object_unbox'), 'pointer', ['pointer']);
+    var findClass = new NativeFunction(FN['mono_class_from_name'], 'pointer', ['pointer', 'pointer', 'pointer']);
+    var findMethod = new NativeFunction(FN['mono_class_get_method_from_name'], 'pointer', ['pointer', 'pointer', 'int']);
+    var name = function (value) { return Memory.allocUtf8String(value); };
+    var giftClass = findClass(gameImage, name('Role.Action'), name('Action_Give'));
+    var bridge = findMethod(loaderClass, name('TryHandleNativeGift'), 3);
+    if (giftClass.isNull() || bridge.isNull()) throw new Error('赠礼入口未找到');
+    var method = findMethod(giftClass, name('_onGiveItem'), 2);
+    if (method.isNull()) throw new Error('赠礼回调未找到');
+    var body = new NativeFunction(FN['mono_compile_method'], 'pointer', ['pointer'])(method);
+    if (body.isNull()) throw new Error('赠礼回调地址不可用');
+    var original = new NativeFunction(body, 'void', ['pointer', 'pointer', 'pointer']);
+    var invoke = new NativeFunction(FN['mono_runtime_invoke'], 'pointer', ['pointer', 'pointer', 'pointer', 'pointer']);
+    var unityThread = Process.getCurrentThreadId();
+    Interceptor.replace(body, new NativeCallback(function (action, item, sender) {
+      if (Process.getCurrentThreadId() !== unityThread || action.isNull() || sender.isNull()) {
+        original(action, item, sender);
+        return;
+      }
+      var args = Memory.alloc(Process.pointerSize * 4), exception = args.add(Process.pointerSize * 3);
+      args.writePointer(action);
+      args.add(Process.pointerSize).writePointer(item);
+      args.add(Process.pointerSize * 2).writePointer(sender);
+      exception.writePointer(ptr(0));
+      var result = invoke(bridge, ptr(0), args, exception);
+      if (exception.readPointer().isNull() && !result.isNull()) {
+        if (unbox(result).readU8() === 0) original(action, item, sender);
+      } else L('[gift] 结算异常，保留本次转移结果供核对');
+    }, 'void', ['pointer', 'pointer', 'pointer']));
+    L('[gift] Action_Give._onGiveItem installed');
+  } catch (e) { L('[gift] 加载失败，保留原版赠礼 ' + e); }
+}
+
+function installSocialLeisureHooks(gameImage, loaderClass) {
   try {
     var mono = getMod('libmonobdwgc-2.0.so');
     var nf = function (name, ret, args) { return new NativeFunction(mono.getExportByName(name), ret, args); };
@@ -85,11 +122,11 @@ function installCompanionLeisureHooks(gameImage, loaderClass) {
     var findClass = nf('mono_class_from_name', 'pointer', ['pointer', 'pointer', 'pointer']);
     var findMethod = nf('mono_class_get_method_from_name', 'pointer', ['pointer', 'pointer', 'int']);
     var npcClass = findClass(gameImage, name(''), name('Npc'));
-    var guard = findMethod(loaderClass, name('HoldCompanionLeisure'), 1);
-    var active = nf('mono_class_get_field_from_name', 'pointer', ['pointer', 'pointer'])(loaderClass, name('ActiveCompanion'));
+    var guard = findMethod(loaderClass, name('HoldSocialLeisure'), 1);
+    var active = nf('mono_class_get_field_from_name', 'pointer', ['pointer', 'pointer'])(loaderClass, name('SocialLeaseCount'));
     var vtable = nf('mono_class_vtable', 'pointer', ['pointer', 'pointer'])(DOMAIN, loaderClass);
     if (npcClass.isNull() || guard.isNull() || active.isNull() || vtable.isNull()) {
-      L('[companion] 同行保护入口未找到');
+      L('[schedule] 社交仲裁入口未找到');
       return;
     }
     var read = nf('mono_field_static_get_value', 'void', ['pointer', 'pointer', 'pointer']);
@@ -104,14 +141,15 @@ function installCompanionLeisureHooks(gameImage, loaderClass) {
       if (!enabled || Process.getCurrentThreadId() !== unityThread || npc.isNull()) return false;
       try {
         read(vtable, active, slot);
-        if (!slot.readPointer().equals(npc)) return false;
+        if (slot.readS32() === 0) return false;
+        slot.writePointer(npc);
         exc.writePointer(ptr(0));
         var result = invoke(guard, ptr(0), slot, exc);
-        if (!exc.readPointer().isNull() || result.isNull()) throw new Error('同行状态判定失败');
+        if (!exc.readPointer().isNull() || result.isNull()) throw new Error('社交状态判定失败');
         return unbox(result).readU8() !== 0;
       } catch (e) {
         enabled = false;
-        L('[companion] 已恢复原生空闲调度 ' + e);
+        L('[schedule] 已恢复原生空闲调度 ' + e);
         return false;
       }
     }
@@ -131,8 +169,8 @@ function installCompanionLeisureHooks(gameImage, loaderClass) {
     Interceptor.replace(leave, new NativeCallback(function (npc, nextScene) {
       if (!held(npc)) originalLeave(npc, nextScene);
     }, 'void', ['pointer', 'pointer']));
-    L('[companion] 同行休闲调度保护已挂载');
-  } catch (e) { L('[companion] 同行保护挂载失败 ' + e); }
+    L('[schedule] NPC leisure and scene guard installed');
+  } catch (e) { L('[schedule] 空闲仲裁挂载失败 ' + e); }
 }
 
 function installNpcChatHook(gameImage, loaderClass) {
