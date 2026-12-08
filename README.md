@@ -9,7 +9,7 @@
 
 ### 这是什么
 
-《众生游》的玩法扩展 MOD。发布物只有：一份纯原创 C# 源码、一份从该源码编译出的托管 DLL、两个加载脚本。它不修改、不替换、也不分发任何游戏本体文件。
+《众生游》的玩法扩展 MOD。仓库提供各插件的原创 C# 源码、托管 DLL 和加载脚本。
 
 ### 功能
 
@@ -21,6 +21,7 @@
 | **跨场景同行与邀约** | 可跨场景同行，陪坐只找同层近处的空座，读书、玩耍、看电视和用餐会同步表现。 |
 | **随身手机** | 满 8 岁或带有通讯电子物品时解锁。竖版手机可查看联系人状态与位置、收发邀约、请亲友过来或选已解锁的公共场所。电脑菜单中有同尺寸的邀约格。 |
 | **多存档管理** | 多槽位暂存、读取、删除与清理，不影响原生存档格式。 |
+| **钢琴家具扩展** | 独立家具插件。原版钢琴动作旁增加弹奏入口，可多指合奏、按音乐等级自动演奏，也可导入本地简谱和 MIDI。 |
 
 ### 安装（需要自己的合法游戏环境）
 
@@ -34,6 +35,31 @@ su -c "sh /data/adb/zhongsheng/launch.sh"
 - 运行日志：`/data/local/tmp/zs_alpha.log`
 - 设备侧启动日志：`/data/adb/zhongsheng/last.log`
 - 想换注入器路径，改 `launch.sh` 里的 `INJ=` 一行即可。
+
+### 钢琴扩展
+
+使用本仓库新版加载脚本时，将家具 DLL 推到下面的位置，再冷启动游戏。
+
+```sh
+adb push dist/ZhongShengFurniture.dll /data/local/tmp/zs_furniture_cs.dll
+```
+
+在钢琴的原版动作菜单选「弹奏钢琴」。自由弹奏可在三组八度间切换。曲库每档收录两段经典主题，伴奏与音色由插件生成。自动演奏按角色音乐星级开放。手弹卡农时，可按 `F# E D C# B A B C#` 或 `D A B F# G D G A` 的顺序弹，同一音名可用任意八度。
+
+将 `.txt` 或 `.mid` 放进游戏的 `files/ModMusic/`，然后在曲库点「重扫曲谱」。下面是一份 UTF-8 编码的两手练习简谱。
+
+```text
+title=二重奏练习
+bpm=96
+key=D
+level=1
+R: 1 2 3:2 | 3+5 2 1:2
+L: 1+5:4 | 4+6:2 1+5:2
+```
+
+`R:` 和 `L:` 分别是右手和左手，独立计时。冒号后的数字是拍数，`+` 连接和弦，`0` 休止。`#4` 和 `b3` 表示升降音，撇号与逗号分别升降八度，也可直接写 `C#4`。MIDI 支持 SMF 0、1、2 及速度变化和延音踏板，旋律通道用同一钢琴音色，超出三组八度的音按八度折回。[MIDI Association 标准](https://midi.org/standard-midi-files)
+
+家具源码单独编译，只引用玩家本地的游戏和 Unity 程序集。
 
 ### 完整性校验
 
@@ -52,7 +78,7 @@ sha256sum -c SHA256SUMS.txt
 
 ### 从源码构建
 
-`src/ZhongShengMod.cs` 是完整可编译源码（Mono / Unity，引用游戏程序集与 `LitJson`、`UnityEngine`）。用你自己的游戏程序集作为引用编译出 `ZhongShengMod.dll` 即可；编译产物不入库，只以 `dist/` 里的单一 DLL 发布。
+`src/ZhongShengMod.cs` 与 `src/ZhongShengFurniture.cs` 各自编译为同名 DLL。构建使用游戏自带的 Mono / Unity 程序集，家具 DLL 还需引用 `UnityEngine.AudioModule.dll`。
 
 ### 许可
 

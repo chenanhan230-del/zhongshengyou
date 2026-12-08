@@ -1,6 +1,6 @@
-# ---- 发布白名单：本仓库只允许纯原创源码与一个编译产物 ----
+# ---- 发布白名单：本仓库只允许原创源码与指定插件产物 ----
 
-# 二进制：仅允许 dist/ZhongShengMod.dll，其余一律忽略
+# 二进制：仅允许 dist/ 下列出的两份插件
 *.exe
 *.so
 *.apk
@@ -12,6 +12,7 @@
 *.zip
 *.dll
 !dist/ZhongShengMod.dll
+!dist/ZhongShengFurniture.dll
 
 # 游戏本体 / 反编译产物 / 私有副本
 Assembly-CSharp*.dll
