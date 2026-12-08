@@ -1,4 +1,4 @@
-# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.2-alpha
+# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.3-alpha
 
 > 纯原创玩法扩展，以托管 DLL 形式在玩家**自有的合法本地环境**（游戏 v1.1.26）中加载。
 > An original gameplay extension loaded as a managed DLL into the player's **own legally obtained local copy** of the game (v1.1.26).
@@ -19,9 +19,11 @@
 | **原生云朵社交** | 对话选项环绕主角，NPC 资料显示在左上角。NPC 可互相走近聊天，也会在主角空闲时搭话。接下 NPC 主动发出的邀请即可开始聊，自动赠礼关闭。 |
 | **AI 对话** | 任何 **OpenAI 兼容**端点都能接：本地 llama.cpp / Ollama / vLLM，或云端服务。默认 `http://127.0.0.1:8081/v1`，默认模型 `qwen4-35b`。**默认 API Key 为空字符串**，首次使用请自行在游戏内配置面板填写。 |
 | **跨场景同行与邀约** | 可跨场景同行，陪坐只找同层近处的空座，读书、玩耍、看电视和用餐会同步表现。 |
+| **赠礼与喜好记忆** | 用原版选物框送礼，双方背包到账后才结算。同日连送的增益递减，已发现的礼物喜好显示在 NPC 档案，并随槽位保存。 |
+| **日程与空闲窗口** | 手机联系人显示课间、放学、休息日或下课时间，邀约预留返程。上课、工作、睡眠和用餐优先于同行、做客、围观和闲聊。 |
 | **随身手机** | 满 8 岁或带有通讯电子物品时解锁。竖版手机可查看联系人状态与位置、收发邀约、请亲友过来或选已解锁的公共场所。电脑菜单中有同尺寸的邀约格。 |
 | **多存档管理** | 多槽位暂存、读取、删除与清理，不影响原生存档格式。 |
-| **钢琴家具扩展** | 独立家具插件。原版钢琴动作旁增加弹奏入口，可多指合奏、按音乐等级自动演奏，也可导入本地简谱和 MIDI。 |
+| **钢琴家具扩展** | 独立家具插件。可多指合奏、按音乐等级自动演奏，或导入本地简谱和 MIDI。《卡农》吸引附近空闲角色驻足至曲终或 20 秒，硬日程可提前接管。 |
 
 ### 安装（需要自己的合法游戏环境）
 
@@ -90,7 +92,7 @@ MIT，见 [LICENSE](LICENSE)。
 
 ### What this is
 
-A gameplay extension for **The Lives** (众生游). The release contains exactly: one original C# source file, one managed DLL compiled from it, and two loader scripts. No game files are modified, replaced, or redistributed.
+A gameplay extension for **The Lives** (众生游). The release includes the original C# sources, two managed plug-ins and their loader scripts.
 
 ### Features
 
@@ -98,6 +100,7 @@ A gameplay extension for **The Lives** (众生游). The release contains exactly
 - **Native cloud social layer** — idle NPCs chat with each other or approach an idle player. Accepting their offer starts a conversation. Automatic gifts are disabled.
 - **AI dialogue** — works with any **OpenAI-compatible** endpoint: local llama.cpp / Ollama / vLLM, or a cloud service. Default base `http://127.0.0.1:8081/v1`, default model `qwen4-35b`. The **default API key is an empty string** — set your own in the in-game settings panel on first use.
 - **Cross-scene companionship & invitations** — talk and sit together nearby, with mirroring for reading, play, watching TV, or meals.
+- **Gift preferences and schedules** — confirmed transfers unlock a record in the NPC profile, and repeated gifts earn less favor on the same day. The phone shows school and free periods and reserves return time for invitations. Piano listeners yield to work, school, sleep, and meals.
 - **Handset** — unlocks at age 8 or with a matching electronic item. Browse contacts, invite visitors, or accept invitations to public places. Computer furniture offers another entry point.
 - **Multi-slot save management** — save, load, delete and prune scratch slots without touching the vanilla save format.
 

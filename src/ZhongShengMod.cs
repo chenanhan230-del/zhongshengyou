@@ -15,12 +15,15 @@ using LitJson;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UnityEngine.UI;
+using NativeAction = Role.Action.IAction;
+using NativeActionType = Role.Action.ActionType;
+using NativeTask = Role.Action.TaskAction;
 
 namespace ZhongShengMod
 {
     public static class Loader
     {
-        public const string Version = "v0.1.2-alpha";
+        public const string Version = "v0.1.3-alpha";
         private static ModHost _host;
         internal static global::Npc ActiveCompanion;
 
@@ -61,9 +64,42 @@ namespace ZhongShengMod
             return _host != null && _host.HasDialogueWith(npc);
         }
 
-        public static bool HoldCompanionLeisure(global::Npc npc)
+        public static bool TryHandleNativeGift(global::Role.Action.Action_Give action, global::ItemGoods item,
+            global::Character from)
         {
-            return _host != null && npc != null && npc == ActiveCompanion && !SocialCompanionManager.HasMandatoryDuty(npc);
+            var player = from as global::Player;
+            var npc = action == null ? null : action.owner as global::Npc;
+            if (_host == null || npc == null || player == null) return false;
+            // The original item selector still owns closing and completing Action_Give.
+            _host.ReceiveNativeGift(player, npc, item);
+            return true;
+        }
+
+        internal static int SocialLeaseCount;
+
+        public static bool HoldSocialLeisure(global::Npc npc)
+        {
+            return _host != null && SocialOccupancy.HoldsLeisure(npc);
+        }
+
+        public static int HoldPianoAudience(global::Npc npc)
+        {
+            if (_host == null || npc == null || !npc.isActiveAndEnabled || npc.onChat || npc.chatTarget != null ||
+                SocialSchedule.GetSocialFreeWindow(npc).MinutesLeft < 2) return 0;
+            return SocialOccupancy.Acquire(npc, SocialPriority.Ambient, Time.unscaledTime + 32f);
+        }
+
+        // 1 = still owned, 2 = native duty, 0 = released or claimed by another session.
+        public static int PianoAudienceStatus(global::Npc npc, int token)
+        {
+            if (npc == null) return 0;
+            if (SocialSchedule.HasMandatoryDuty(npc)) return 2;
+            return SocialOccupancy.Owns(npc, token) ? 1 : 0;
+        }
+
+        public static void ReleasePianoAudience(global::Npc npc, int token)
+        {
+            SocialOccupancy.Release(npc, token);
         }
     }
 
@@ -1117,7 +1153,7 @@ namespace ZhongShengMod
             float x = portrait.xMax + pad, width = invite.xMin - x - pad * .5f;
             GUI.Label(new Rect(x, row.y + 5f * u, width, row.height * .35f), contact.Name, _phoneName);
             GUI.Label(new Rect(x, row.y + row.height * .37f, width, row.height * .28f), contact.Relation, _phoneMeta);
-            GUI.Label(new Rect(x, row.y + row.height * .64f, width, row.height * .29f), contact.Location, _phoneMeta);
+            GUI.Label(new Rect(x, row.y + row.height * .64f, width, row.height * .29f), contact.Availability, _phoneMeta);
             bool pressed = _comicHeld && invite.Contains(_comicHeldOrigin) && invite.Contains(_comicHeldPoint);
             DrawCloud(invite, new CloudControl { Label = "邀约", FontScale = .85f, Highlight = true }, 1f, pressed);
             float statusY = invite.yMax + 1f * u;
@@ -1134,7 +1170,7 @@ namespace ZhongShengMod
         {
             PhoneSocial.Contact contact = _phoneContact;
             if (contact == null) { ShowPhonePage(PhonePage.Contacts); return; }
-            Rect card = new Rect(x, y, width, 125f * u);
+            Rect card = new Rect(x, y, width, 138f * u);
             ComicCard(card, Color.white);
             GUI.Label(card, contact.Display, _comicAnswer);
             y = card.yMax + 11f * u;
@@ -1288,11 +1324,16 @@ namespace ZhongShengMod
             internal Task<DialogueTurn> Pending;
             internal DialogueTurn Turn;
             internal string Card, FavorLine, Likes, Dislikes, Status, LastPlayerLine, Error;
+            internal string[] Gifts;
+            internal string GiftTitle;
+            internal bool HasGifts;
+            internal int GiftPage, GiftPages;
             internal string Draft = "", DraftLabel = "|";
             internal bool DraftCaret;
             internal bool Free, Greeted, CanReroll;
             internal GameObject HiddenActionFrame;
             internal int AvailableDestinations;
+            internal int Lease;
             internal float ResultAt, ReplyHintUntil;
             internal bool NeedsGreeting { get { return !Context.Social.IsFamily && Context.Favor < 1f && !Greeted; } }
 
@@ -1314,6 +1355,15 @@ namespace ZhongShengMod
                     ? "眨巴着眼睛，想了想怎么接话……）" : "顿了顿，像在琢磨怎么开口……）");
                 SpeechHint = context.Npc.Name + " · 选一句回应";
                 RefreshCard();
+                RefreshGifts();
+            }
+
+            internal void RefreshGifts()
+            {
+                Gifts = GiftMemory.ProfileLines(global::MainGame.instance.gameDataID, Npc.cId, GiftPage, out GiftPages);
+                HasGifts = GiftPages != 0;
+                GiftTitle = GiftPages > 1 ? "礼物偏好　" + (GiftPage + 1) + "/" + GiftPages :
+                    HasGifts ? "礼物偏好" : "礼物偏好　尚未发现";
             }
 
             internal void RefreshCard()
@@ -1356,6 +1406,29 @@ namespace ZhongShengMod
             return _dialogue != null && _dialogue.Npc == npc;
         }
 
+        internal void ReceiveNativeGift(global::Player player, global::Npc npc, global::ItemGoods item)
+        {
+            try
+            {
+                if (_saves.Busy || _saves.ExitNotice != null ||
+                    global::MainGame.instance == null || !global::MainGame.instance.onGamePlayStage ||
+                    player != global::GameWorld.Player || !IsDialogueTarget(npc, player.locatedScene) ||
+                    npc.getDistance(player) > 1.5f || SocialSchedule.HasMandatoryDuty(npc))
+                {
+                    npc.say("这会儿不方便收礼，等一下再给我吧。", 6);
+                    return;
+                }
+                string result = GiftMemory.Transfer(global::MainGame.instance.gameDataID, player, npc, item);
+                if (!npc.say(result, 6)) Say(result);
+                if (HasDialogueWith(npc)) _dialogue.RefreshGifts();
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[ZSM] [赠礼] " + e.GetType().Name + " · " + e.Message);
+                Say("这次赠礼未能完成结算。");
+            }
+        }
+
         internal bool TryOpenDialogue(global::Npc npc, bool seatedTap = false)
         {
             if (!isActiveAndEnabled || _phoneOpen || _saves.Busy ||
@@ -1385,6 +1458,16 @@ namespace ZhongShengMod
             DialogueContext context = CaptureDialogueContext(player, npc, scene);
             var session = new DialogueSession(player, npc, manager, scene, world.system, context,
                 _topicProvider.GetTopics(context), GetDialogueHistory(player, npc));
+            if (!_companions.IsFollowingPlayer(npc))
+            {
+                session.Lease = SocialOccupancy.Acquire(npc, SocialPriority.Dialogue);
+                if (session.Lease == 0)
+                {
+                    session.Lifetime.Dispose();
+                    npc.say("我这会儿走不开，等一下再聊吧。", 5);
+                    return true;
+                }
+            }
             if (invitedByNpc)
             {
                 NpcSocial.AcceptRecentOffer(npc);
@@ -1525,6 +1608,7 @@ namespace ZhongShengMod
             DialogueSession session = _dialogue;
             if (session == null) return;
             _dialogue = null;
+            SocialOccupancy.Release(session.Npc, session.Lease);
             RetireDialogueClouds();
             CloseFreeKeyboard();
             if (session.HiddenActionFrame != null) session.HiddenActionFrame.SetActive(true);
@@ -1541,6 +1625,7 @@ namespace ZhongShengMod
             CloseDialogue();
             _companions.Reset();
             NpcSocial.Reset();
+            SocialOccupancy.Reset();
             ClosePhone();
             SetComputerMenu(null);
             _phone.Reset(null);
@@ -1593,6 +1678,13 @@ namespace ZhongShengMod
             }
 
             DialogueSession session = _dialogue;
+            if (session != null && (SocialSchedule.HasMandatoryDuty(session.Npc) ||
+                (session.Lease != 0 && !SocialOccupancy.Owns(session.Npc, session.Lease) &&
+                 !_companions.IsFollowingPlayer(session.Npc))))
+            {
+                CloseDialogue();
+                return;
+            }
             if (session == null || session.Pending == null || !session.Pending.IsCompleted) return;
             Task<DialogueTurn> completed = session.Pending;
             session.Pending = null;
@@ -2184,7 +2276,7 @@ namespace ZhongShengMod
             Rect screen = Screen.safeArea;
             Rect viewport = Rect.MinMaxRect(screen.xMin, Screen.height - screen.yMax, screen.xMax, Screen.height - screen.yMin);
             _profileCard = new Rect(viewport.xMin + 14f * unit, Mathf.Max(viewport.yMin + 12f, Screen.height * .181f),
-                Mathf.Min(302f * unit, viewport.width * .26f), 328f * unit);
+                Mathf.Min(302f * unit, viewport.width * .26f), (session.HasGifts ? 465f : 371f) * unit);
             float left = Mathf.Max(WithShadow(_profileCard).xMax + 8f * unit, GmButtonRect().xMax) + 4f;
             Rect safe = Rect.MinMaxRect(left, Mathf.Max(viewport.yMin + 5f, Screen.height * .18f),
                 viewport.xMax - 6f, Mathf.Min(viewport.yMax - 5f, Screen.height * .78f));
@@ -2909,8 +3001,26 @@ namespace ZhongShengMod
             GUI.Label(name, session.Context.Npc.Name, _comicCentered);
             GUI.Label(new Rect(x + 5f * unit, name.yMax + 6f * unit, width - 5f * unit, 32f * unit), session.Card, _comicSmall);
             GUI.Label(new Rect(x + 5f * unit, name.yMax + 38f * unit, width - 5f * unit, 32f * unit), session.FavorLine, _comicSmall);
-            DrawProfilePreference(new Rect(x, name.yMax + 80f * unit, width, 51f * unit), "喜欢", session.Likes, unit);
-            DrawProfilePreference(new Rect(x, name.yMax + 132f * unit, width, 51f * unit), "不喜欢", session.Dislikes, unit);
+            DrawProfilePreference(new Rect(x, name.yMax + 80f * unit, width, 51f * unit), "爱聊", session.Likes, unit);
+            DrawProfilePreference(new Rect(x, name.yMax + 132f * unit, width, 51f * unit), "不爱聊", session.Dislikes, unit);
+            float gifts = name.yMax + 181f * unit;
+            Rect giftTitle = new Rect(x, gifts, width, 30f * unit);
+            if (session.GiftPages > 1)
+            {
+                if (ComicButton(giftTitle, session.GiftTitle))
+                {
+                    session.GiftPage = (session.GiftPage + 1) % session.GiftPages;
+                    session.RefreshGifts();
+                }
+            }
+            else GUI.Label(giftTitle, session.GiftTitle, _comicSmall);
+            if (session.HasGifts)
+            {
+                gifts += 30f * unit;
+                DrawProfilePreference(new Rect(x, gifts, width, 34f * unit), "喜爱", session.Gifts[0], unit);
+                DrawProfilePreference(new Rect(x, gifts + 34f * unit, width, 34f * unit), "一般", session.Gifts[1], unit);
+                DrawProfilePreference(new Rect(x, gifts + 68f * unit, width, 34f * unit), "厌恶", session.Gifts[2], unit);
+            }
             float button = (width - gap) * .5f;
             float y = card.yMax - inset - 49f * unit, height = 49f * unit;
             bool composing = session.Page == DialoguePage.Compose;
@@ -4526,6 +4636,185 @@ namespace ZhongShengMod
         {
             JsonData value = Get(data, key);
             return value != null && value.IsString ? (string)value : fallback;
+        }
+    }
+
+    internal static class GiftMemory
+    {
+        internal const string FileName = "mod_social.json";
+        private const int MaxBytes = 4 * 1024 * 1024;
+        private const double QuantityTolerance = .0001;
+        internal static string ActivePath { get { return Path.Combine(Path.Combine(ModJsonFiles.Root, "Active"), FileName); } }
+
+        private enum Rating { Dislike = -1, Neutral = 0, Like = 1 }
+
+        private static JsonData Open(string path, string life)
+        {
+            JsonData data = ModJsonFiles.Read(path, MaxBytes);
+            if (data == null) return null;
+            JsonData version = ModJsonFiles.Get(data, "version"), gifts = ModJsonFiles.Get(data, "gifts");
+            if (version == null || !version.IsInt || (int)version != 1 || gifts == null || !gifts.IsObject)
+                throw new FormatException("社交记录格式异常");
+            return ModJsonFiles.String(data, "lifeId") == life ? data : null;
+        }
+
+        private static JsonData Object()
+        {
+            var value = new JsonData();
+            value.SetJsonType(JsonType.Object);
+            return value;
+        }
+
+        private static int ReadInt(JsonData data, string key, int fallback)
+        {
+            JsonData value = ModJsonFiles.Get(data, key);
+            return value != null && value.IsInt ? (int)value : fallback;
+        }
+
+        internal static string[] ProfileLines(string life, int npcId, int page, out int pages)
+        {
+            string[] lines = { "—", "—", "—" };
+            pages = 0;
+            try
+            {
+                JsonData npc = ModJsonFiles.Get(ModJsonFiles.Get(Open(ActivePath, life), "gifts"), Key(npcId));
+                JsonData items = ModJsonFiles.Get(npc, "items");
+                if (items == null || !items.IsArray) return lines;
+                var names = new[] { new List<string>(3), new List<string>(3), new List<string>(3) };
+                for (int i = 0; i < items.Count; i++)
+                {
+                    JsonData entry = items[i];
+                    int rating = ReadInt(entry, "rating", 9);
+                    if (rating < -1 || rating > 1) continue;
+                    int group = 1 - rating;
+                    string name = ModJsonFiles.String(entry, "name");
+                    if (name.Length == 0) continue;
+                    names[group].Add(name);
+                }
+                foreach (List<string> group in names) pages = Math.Max(pages, (group.Count + 1) / 2);
+                int offset = Mathf.Clamp(page, 0, Math.Max(0, pages - 1)) * 2;
+                for (int i = 0; i < names.Length; i++)
+                    if (offset < names[i].Count)
+                        lines[i] = names[i][offset] + (offset + 1 < names[i].Count ? "、" + names[i][offset + 1] : "");
+            }
+            catch (Exception e) { Debug.LogWarning("[ZSM] [赠礼] 读取记忆 " + e.GetType().Name); }
+            return lines;
+        }
+
+        private static string Key(int id) { return id.ToString(CultureInfo.InvariantCulture); }
+
+        private static double Quantity(global::GoodsPack pack, string id, int level)
+        {
+            double sum = 0;
+            foreach (global::ItemGoods item in pack.itemList)
+                if (item != null && item.itemId == id && item.uLevel == level) sum += item.durability;
+            return sum;
+        }
+
+        private static bool SeparateStack(global::GoodsPack target, global::ItemGoods gift)
+        {
+            if (!gift.itemData.canStack) return true;
+            foreach (global::ItemGoods item in target.itemList)
+                if (item != null && item.itemId == gift.itemId && item.uLevel == gift.uLevel)
+                    return !item.complete || item.stateName.key != gift.stateName.key;
+            return true; // Keep the exact item and its condition when there is no matching stack.
+        }
+
+        internal static float GiftMultiplier(int previous)
+        {
+            return previous <= 0 ? 1f : Mathf.Max(.125f, Mathf.Pow(.5f, previous));
+        }
+
+        internal static string Transfer(string life, global::Player player, global::Npc npc, global::ItemGoods item)
+        {
+            global::GoodsPack from = player.goodsPack, to = npc.goodsPack;
+            if (item == null || item.itemData == null || from == null || to == null || item.ownerPack != from ||
+                !from.itemList.Contains(item) || !item.complete ||
+                double.IsNaN(item.durability) || double.IsInfinity(item.durability) || item.durability <= QuantityTolerance)
+                return "你身上没有这件可送的东西。";
+            if (!to.checkGoodsClass(item.classId)) return "这个我收不了，你留着吧。";
+            if (string.IsNullOrEmpty(life) || global::GameWorld.Time == null)
+                return "等当前人生加载好再送吧。";
+
+            string id = item.itemId;
+            int level = item.uLevel;
+            double amount = item.durability;
+            string name = string.IsNullOrEmpty(item.uName.str) ? id : item.uName.str;
+            string state = item.stateName.key;
+            string localized = item.stateName.text;
+            bool rotten = item.classId == 1 && (state == "腐烂" || localized == "腐烂" || localized == "腐爛");
+            bool spoiled = item.classId == 1 && (state == "变质" || localized == "变质" || localized == "變質");
+            bool leftover = item.classId == 1 && amount < 100d && !rotten && !spoiled;
+            string condition = rotten ? "腐烂" : spoiled ? "变质" : leftover ? "吃剩" : "";
+            string recordKey = id + "/" + condition;
+            var info = npc.Info.InteractiveInfo;
+            bool wanted = condition.Length == 0 && info.isWantItem(item);
+            JsonData root = Open(ActivePath, life) ?? Object();
+            root["version"] = 1;
+            root["lifeId"] = life;
+            JsonData gifts = ModJsonFiles.Get(root, "gifts") ?? Object();
+            root["gifts"] = gifts;
+            string npcKey = Key(npc.cId);
+            JsonData record = ModJsonFiles.Get(gifts, npcKey);
+            if (record == null || !record.IsObject) record = Object();
+            int day = global::GameWorld.Time.totalSecond / 86400;
+            int previous = ReadInt(record, "day", -1) == day ? Math.Max(0, ReadInt(record, "count", 0)) : 0;
+            JsonData older = ModJsonFiles.Get(record, "items");
+            bool liked = wanted;
+            if (!liked && condition.Length == 0 && older != null && older.IsArray)
+                for (int i = 0; i < older.Count; i++)
+                    if (ModJsonFiles.String(older[i], "key") == recordKey &&
+                        ReadInt(older[i], "rating", 0) == (int)Rating.Like) { liked = true; break; }
+
+            float favor = rotten ? -.5f : spoiled ? -.2f : leftover ? -.1f : liked ? .4f :
+                item.classId == 1 ? .05f + .02f * level : Mathf.Clamp(global::GameWorldManager.instance.getItemSellCost(item) * .004f, .01f, .3f);
+            double source = Quantity(from, id, level), destination = Quantity(to, id, level);
+            bool separate = condition.Length != 0 || SeparateStack(to, item);
+            from.swap(item, to, onlySwap: separate);
+            double debit = source - Quantity(from, id, level), credit = Quantity(to, id, level) - destination;
+            double tolerance = Math.Max(QuantityTolerance, amount * 1e-8);
+            if (from.itemList.Contains(item) || Math.Abs(debit - amount) > tolerance || Math.Abs(credit - amount) > tolerance ||
+                double.IsNaN(debit) || double.IsNaN(credit) ||
+                (separate && (!to.itemList.Contains(item) || item.ownerPack != to)))
+            {
+                Debug.LogWarning("[ZSM] [赠礼] 到账未确认 NPC " + npc.cId + " · " + id + " · " + debit + "/" + credit);
+                return "没能确认礼物到账，这次先不结算。";
+            }
+
+            if (wanted) info.isLikeItem(item);
+            float intensity = favor > 0 ? GiftMultiplier(previous) : 1f;
+            float factor;
+            if (global::Role.Action.ActionFunc.FavorRateDic.TryGetValue((int)npc.Info.Interpersonal.getFavorValue(player), out factor))
+                npc.Info.Interpersonal.addFavorValue(player, favor * factor * intensity);
+            if (favor > 0) info.patienceValue += favor * intensity * 2f;
+            npc.Info.FeelingValue.addValue(favor < 0 ? (rotten ? -5 : -3) : Math.Max(1, (liked ? 4 : 2) * intensity));
+            if (favor > 0) player.Info.FeelingValue.addValue(intensity);
+
+            var entry = Object();
+            entry["key"] = recordKey;
+            entry["name"] = condition.Length == 0 ? name : name + "（" + condition + "）";
+            entry["rating"] = (int)(favor < 0 ? Rating.Dislike : liked ? Rating.Like : Rating.Neutral);
+            var items = new JsonData();
+            items.SetJsonType(JsonType.Array);
+            items.Add(entry);
+            if (older != null && older.IsArray)
+                for (int i = 0; i < older.Count; i++)
+                    if (ModJsonFiles.String(older[i], "key") != recordKey) items.Add(older[i]);
+            record["day"] = day;
+            record["count"] = Math.Min(999, previous + 1);
+            record["items"] = items;
+            gifts[npcKey] = record;
+            try { ModJsonFiles.Write(ActivePath, root); }
+            catch (Exception e)
+            {
+                Debug.LogWarning("[ZSM] [赠礼] 到账已结算，记忆写入失败 " + e.GetType().Name + " · " + e.Message);
+                return "礼物收到了，可是礼物记忆没能保存。";
+            }
+            Debug.Log("[ZSM] [赠礼] 到账 NPC " + npc.cId + " · " + id + " · 数量 " + credit +
+                " · 评级 " + (int)entry["rating"] + " · 今日第 " + (previous + 1) + " 次");
+            return rotten ? "都烂了！下次别拿这个送人。" : spoiled ? "这都变质了，我可不喜欢。" :
+                leftover ? "这是吃剩的吧？下次还是算了。" : liked && previous == 0 ?
+                "这个我喜欢！你还记得我想要呀。" : previous > 0 ? "谢谢，今天已经收过礼物啦。" : "谢谢你，我收下啦。";
         }
     }
 
@@ -6586,14 +6875,24 @@ namespace ZhongShengMod
             File.Copy(save, copy);
             foreach (string log in Directory.GetFiles(from, "*.glog"))
                 File.Copy(log, Path.Combine(to, Path.GetFileName(log)));
-            CopyPersonas(from, to);
+            CopySidecars(from, to);
             ValidateSave(copy);
         }
 
-        private static void CopyPersonas(string from, string to)
+        private static readonly string[] SocialSidecars = { PersonaStore.FileName, GiftMemory.FileName };
+
+        private static string ActiveSidecar(string name)
         {
-            string source = from == GameDir ? PersonaStore.ActivePath : Path.Combine(from, PersonaStore.FileName);
-            if (File.Exists(source)) File.Copy(source, Path.Combine(to, PersonaStore.FileName));
+            return Path.Combine(Path.Combine(ModJsonFiles.Root, "Active"), name);
+        }
+
+        private static void CopySidecars(string from, string to)
+        {
+            foreach (string name in SocialSidecars)
+            {
+                string source = from == GameDir ? ActiveSidecar(name) : Path.Combine(from, name);
+                if (File.Exists(source)) File.Copy(source, Path.Combine(to, name));
+            }
         }
 
         private static void CaptureLive(string folder)
@@ -6605,7 +6904,7 @@ namespace ZhongShengMod
                 Directory.CreateDirectory(folder);
                 foreach (string log in Directory.GetFiles(GameDir, "*.glog"))
                     File.Copy(log, Path.Combine(folder, Path.GetFileName(log)));
-                CopyPersonas(GameDir, folder);
+                CopySidecars(GameDir, folder);
             }
             if (File.Exists(NativeCachePath)) File.Copy(NativeCachePath, Path.Combine(folder, CacheCopyName));
         }
@@ -6648,10 +6947,13 @@ namespace ZhongShengMod
                 File.Delete(log);
             ReplaceFile(restoreNativeCache ? Path.Combine(incoming, CacheCopyName) : null, NativeCachePath);
             ReplaceFile(incoming == null ? null : Path.Combine(incoming, SaveName), PrimaryPath);
-            string personas = incoming == null ? null : Path.Combine(incoming, PersonaStore.FileName);
-            if (personas != null && File.Exists(personas))
-                Directory.CreateDirectory(Path.GetDirectoryName(PersonaStore.ActivePath));
-            ReplaceFile(personas, PersonaStore.ActivePath);
+            foreach (string name in SocialSidecars)
+            {
+                string source = incoming == null ? null : Path.Combine(incoming, name);
+                string active = ActiveSidecar(name);
+                if (source != null && File.Exists(source)) Directory.CreateDirectory(Path.GetDirectoryName(active));
+                ReplaceFile(source, active);
+            }
             if (incoming == null) return;
             foreach (string log in Directory.GetFiles(incoming, "*.glog"))
                 ReplaceFile(log, Path.Combine(GameDir, Path.GetFileName(log)));
@@ -6685,9 +6987,13 @@ namespace ZhongShengMod
         {
             if (File.Exists(NativeCachePath)) return false;
             string[] logs = Directory.GetFiles(GameDir, "*.glog");
-            string expectedPersonas = incoming == null ? null : Path.Combine(incoming, PersonaStore.FileName);
-            bool expected = expectedPersonas != null && File.Exists(expectedPersonas);
-            if (expected != File.Exists(PersonaStore.ActivePath) || (expected && !SameFile(expectedPersonas, PersonaStore.ActivePath))) return false;
+            foreach (string name in SocialSidecars)
+            {
+                string source = incoming == null ? null : Path.Combine(incoming, name);
+                string active = ActiveSidecar(name);
+                bool expected = source != null && File.Exists(source);
+                if (expected != File.Exists(active) || (expected && !SameFile(source, active))) return false;
+            }
             if (incoming == null) return !File.Exists(PrimaryPath) && logs.Length == 0;
             if (!SameFile(Path.Combine(incoming, SaveName), PrimaryPath)) return false;
             if (Directory.GetFiles(incoming, "*.glog").Length != logs.Length) return false;
@@ -6731,6 +7037,323 @@ namespace ZhongShengMod
         }
     }
     internal enum FollowPolicy { None, HugParent, PlayWithParent, PlayWithPeer, WalkTogether }
+    internal enum SocialTimeKind { Free, BeforeSchool, Recess, AfterSchool, RestDay, Class, Work, Sleep, Meal }
+
+    internal struct SocialFreeWindow
+    {
+        internal readonly SocialTimeKind Kind;
+        internal readonly int Now, Until;
+        internal bool Busy { get { return Kind >= SocialTimeKind.Class; } }
+        internal int MinutesLeft { get { return Busy ? 0 : Until == int.MaxValue ? int.MaxValue : Math.Max(0, Until - Now); } }
+
+        internal SocialFreeWindow(SocialTimeKind kind, int now, int until)
+        {
+            Kind = kind;
+            Now = now;
+            Until = until;
+        }
+
+        internal string Describe()
+        {
+            if (Busy)
+            {
+                string heading = Kind == SocialTimeKind.Class ? "上课中" : Kind == SocialTimeKind.Sleep ? "休息中" :
+                    Kind == SocialTimeKind.Meal ? "用餐或做饭中" : "工作中";
+                if (Until <= Now || Until == int.MaxValue) return heading;
+                int time = Until % 1440;
+                return heading + " · " + (time / 60).ToString("00") + ":" + (time % 60).ToString("00") +
+                    (Kind == SocialTimeKind.Class ? " 下课" : " 空闲");
+            }
+            string free = Kind == SocialTimeKind.Recess ? "课间空闲" : Kind == SocialTimeKind.AfterSchool ? "放学空闲" :
+                Kind == SocialTimeKind.RestDay ? "休息日" : Kind == SocialTimeKind.BeforeSchool ? "上课前空闲" : "空闲";
+            return MinutesLeft <= 90 ? free + " · 剩余 " + MinutesLeft + " 分钟" : free;
+        }
+    }
+
+    internal static class SocialSchedule
+    {
+        private static readonly FieldInfo Sleep = typeof(global::Npc).GetField("m_sleepTask", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo Cook = typeof(global::Npc).GetField("m_cookTaskList", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo CooksForFamily = typeof(global::Npc).GetField("m_cook", BindingFlags.Instance | BindingFlags.NonPublic);
+
+        internal static int Now
+        {
+            get { return global::GameWorld.Time == null ? 0 : global::GameWorld.Time.totalSecond / 60; }
+        }
+
+        internal struct Scan
+        {
+            private readonly int _now, _day, _index, _cycle;
+            private int _next, _ends, _firstClass, _lastClass;
+            private SocialTimeKind _busy;
+            private bool _hasDayDuty, _hasDuties;
+
+            internal Scan(int now, int index, int cycle)
+            {
+                _now = now;
+                _day = now - now % 1440;
+                _index = index;
+                _cycle = cycle;
+                _next = _firstClass = int.MaxValue;
+                _ends = _lastClass = 0;
+                _busy = SocialTimeKind.Free;
+                _hasDayDuty = _hasDuties = false;
+            }
+
+            private bool Matches(int mask, int offset)
+            {
+                return mask == 0 || (mask & (1 << ((_index + offset) % _cycle))) != 0;
+            }
+
+            internal void Add(SocialTimeKind kind, int mask, int from, int until, bool isDuty)
+            {
+                if (from == until || from < 0 || until < 0 || from >= 1440 || until > 1440) return;
+                _hasDuties |= isDuty;
+                bool wraps = until < from;
+                for (int offset = 0; offset <= 1; offset++)
+                {
+                    if (!Matches(mask, offset)) continue;
+                    int day = _day + offset * 1440;
+                    if (offset == 0)
+                    {
+                        _hasDayDuty |= isDuty;
+                        if (kind == SocialTimeKind.Class)
+                        {
+                            _firstClass = Math.Min(_firstClass, day + (wraps ? 0 : from));
+                            _lastClass = Math.Max(_lastClass, day + (wraps ? 1440 : until));
+                        }
+                    }
+                    if (!wraps) Observe(kind, day + from, day + until);
+                    else
+                    {
+                        int end = day + 1440;
+                        if (Matches(mask, offset + 1)) end += until;
+                        if (until > 0) Observe(kind, day, day + until);
+                        Observe(kind, day + from, end);
+                    }
+                }
+            }
+
+            private void Observe(SocialTimeKind kind, int from, int end)
+            {
+                if (_now >= from && _now < end)
+                {
+                    // Native task selection takes the first active slot before checking cooking and sleep.
+                    if (_busy == SocialTimeKind.Free)
+                    {
+                        _busy = kind;
+                        _ends = end;
+                    }
+                }
+                else if (from > _now) _next = Math.Min(_next, from);
+            }
+
+            internal SocialFreeWindow Result(SocialTimeKind current)
+            {
+                if (current >= SocialTimeKind.Class)
+                    return new SocialFreeWindow(current, _now, current == _busy ? _ends : _now);
+                if (_busy >= SocialTimeKind.Class) return new SocialFreeWindow(_busy, _now, _ends);
+                SocialTimeKind free = _firstClass != int.MaxValue
+                    ? _now < _firstClass ? SocialTimeKind.BeforeSchool : _now < _lastClass ? SocialTimeKind.Recess : SocialTimeKind.AfterSchool
+                    : _hasDuties && !_hasDayDuty ? SocialTimeKind.RestDay : SocialTimeKind.Free;
+                return new SocialFreeWindow(free, _now, _next);
+            }
+        }
+
+        private static SocialTimeKind ForAction(NativeAction action)
+        {
+            if (action == null) return SocialTimeKind.Free;
+            if (action.Type == NativeActionType.Lesson) return SocialTimeKind.Class;
+            if (action.Type == NativeActionType.Sleep) return SocialTimeKind.Sleep;
+            if (action.Type == NativeActionType.Cook ||
+                (action.Type == NativeActionType.Item && action.PlaceInfo != null && action.PlaceInfo.itemGoods != null &&
+                 action.PlaceInfo.itemGoods.classId == 1)) return SocialTimeKind.Meal;
+            return action.dutyData != null ? SocialTimeKind.Work : SocialTimeKind.Free;
+        }
+
+        private static SocialTimeKind ForTask(NativeTask task)
+        {
+            if (task == null) return SocialTimeKind.Free;
+            switch (task.specialType)
+            {
+                case NativeTask.SpecialType.Lesson: return SocialTimeKind.Class;
+                case NativeTask.SpecialType.AutoSleep: return SocialTimeKind.Sleep;
+                case NativeTask.SpecialType.AutoCook:
+                case NativeTask.SpecialType.AutoDine: return SocialTimeKind.Meal;
+                case NativeTask.SpecialType.Normal:
+                    SocialTimeKind kind = ForAction(task.action);
+                    return kind != SocialTimeKind.Free || task.dutyData == null ? kind : SocialTimeKind.Work;
+                default: return SocialTimeKind.Free;
+            }
+        }
+
+        private static SocialTimeKind Current(global::Character actor)
+        {
+            var npc = actor as global::Npc;
+            SocialTimeKind kind = npc == null ? SocialTimeKind.Free : ForTask(npc.currentTaskAction);
+            if (kind != SocialTimeKind.Free) return kind;
+            if (actor.motionController != null && actor.motionController.motionType == global::Role.MotionType.SitSleep)
+                return SocialTimeKind.Sleep;
+            kind = ForAction(actor.actController == null ? null : actor.actController.currentAct);
+            if (kind == SocialTimeKind.Free) kind = ForAction(actor.targetAct);
+            return kind == SocialTimeKind.Free ? ForAction(actor.immediatelyAct) : kind;
+        }
+
+        internal static bool HasMandatoryDuty(global::Npc npc)
+        {
+            return npc != null && Current(npc) >= SocialTimeKind.Class;
+        }
+
+        private static void Add(ref Scan scan, NativeTask task, bool isDuty)
+        {
+            SocialTimeKind kind = ForTask(task);
+            if (kind < SocialTimeKind.Class || task.tempTimeRange == null) return;
+            scan.Add(kind, task.dayMask, task.tempTimeRange.fromTimeValue, task.tempTimeRange.toTimeValue, isDuty);
+        }
+
+        internal static SocialFreeWindow GetSocialFreeWindow(global::Character actor)
+        {
+            global::GameWorldManager world = global::GameWorldManager.instance;
+            if (world == null || world.gameTime == null || world.system == null || actor == null)
+                return new SocialFreeWindow(SocialTimeKind.Work, 0, 0);
+            global::GameTime clock = world.gameTime;
+            int cycle = Math.Max(1, world.system.ratio_dayToSeason) * 4;
+            var scan = new Scan(clock.totalSecond / 60, clock.lDay, cycle);
+            var npc = actor as global::Npc;
+            if (npc != null && npc.taskList.Count != 0)
+            {
+                foreach (NativeTask task in npc.taskList) Add(ref scan, task, true);
+            }
+            else
+            {
+                foreach (global::DutyData duty in actor.dutyList)
+                {
+                    if (duty == null || !duty._check) continue;
+                    foreach (global::DutyData.TaskData task in duty.taskDataList)
+                    {
+                        if (task.actionData == null || task.actionData is global::DutyData.TaskData.ActionData_Free) continue;
+                        var special = task.actionData as global::DutyData.TaskData.ActionData_SpecialType;
+                        SocialTimeKind kind = special == null ? SocialTimeKind.Work :
+                            special.actionType == (int)NativeActionType.Lesson ? SocialTimeKind.Class :
+                            special.actionType == (int)NativeActionType.Sleep ? SocialTimeKind.Sleep :
+                            special.actionType == (int)NativeActionType.Cook ? SocialTimeKind.Meal : SocialTimeKind.Work;
+                        scan.Add(kind, task.dayMask, task.timeRange.fromTimeValue, task.timeRange.toTimeValue, true);
+                    }
+                }
+            }
+            if (npc != null)
+            {
+                // Meals without a ready dish are provisional. Current() catches a meal that actually starts.
+                var cooking = Cook == null ? null : Cook.GetValue(npc) as NativeTask[];
+                if (cooking != null && (CooksForFamily == null || (bool)CooksForFamily.GetValue(npc)))
+                    foreach (NativeTask task in cooking) Add(ref scan, task, false);
+                if (Sleep != null) Add(ref scan, (NativeTask)Sleep.GetValue(npc), false);
+                if (npc.currentTaskAction != null && npc.currentTaskAction.specialType == NativeTask.SpecialType.AutoDine)
+                    Add(ref scan, npc.currentTaskAction, false);
+            }
+            return scan.Result(Current(actor));
+        }
+
+        internal static bool TryMeeting(global::Player player, global::Npc npc, global::GameScene destination,
+            out int finishBy, out string status)
+        {
+            finishBy = int.MaxValue;
+            SocialFreeWindow guest = GetSocialFreeWindow(npc), host = GetSocialFreeWindow(player);
+            if (guest.Busy || host.Busy)
+            {
+                status = (guest.Busy ? guest : host).Describe();
+                return false;
+            }
+            bool local = player.locatedScene == destination && npc.locatedScene == destination;
+            int travel = local ? 3 : 15;
+            int end = Math.Min(guest.Until, host.Until);
+            finishBy = end == int.MaxValue ? end : end - travel;
+            if (finishBy - guest.Now < (local ? 3 : 10))
+            {
+                status = (guest.Until <= host.Until ? guest : host).Describe() + " · 来回时间不够，改个时段吧。";
+                return false;
+            }
+            status = null;
+            return true;
+        }
+    }
+
+    internal enum SocialPriority { Ambient = 1, Dialogue = 2, Companion = 3, Story = 4 }
+
+    internal static class SocialOccupancy
+    {
+        private sealed class Lease
+        {
+            internal int Token, EndMinute;
+            internal float Until;
+            internal SocialPriority Priority;
+        }
+
+        private static readonly Dictionary<global::Npc, Lease> Active = new Dictionary<global::Npc, Lease>();
+        private static readonly FieldInfo MoveEnd = typeof(global::Character)
+            .GetField("m_moveEndEvent", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static int _token;
+
+        private static bool Current(global::Npc npc, Lease lease)
+        {
+            return npc != null && Time.unscaledTime < lease.Until && SocialSchedule.Now < lease.EndMinute &&
+                !SocialSchedule.HasMandatoryDuty(npc);
+        }
+
+        internal static int Acquire(global::Npc npc, SocialPriority priority, float until = float.PositiveInfinity,
+            int endMinute = int.MaxValue)
+        {
+            if (npc == null || SocialSchedule.HasMandatoryDuty(npc) || SocialSchedule.Now >= endMinute) return 0;
+            Lease current;
+            if (Active.TryGetValue(npc, out current) && Current(npc, current) && current.Priority >= priority) return 0;
+            if (_token == int.MaxValue) _token = 0;
+            Active[npc] = new Lease { Token = ++_token, Priority = priority, Until = until, EndMinute = endMinute };
+            Loader.SocialLeaseCount = Active.Count;
+            return _token;
+        }
+
+        internal static bool Owns(global::Npc npc, int token)
+        {
+            Lease lease;
+            return token != 0 && npc != null && Active.TryGetValue(npc, out lease) && lease.Token == token && Current(npc, lease);
+        }
+
+        internal static bool HoldsLeisure(global::Npc npc)
+        {
+            Lease lease;
+            return npc != null && Active.TryGetValue(npc, out lease) && Current(npc, lease);
+        }
+
+        internal static void SetDeadline(global::Npc npc, int token, int endMinute)
+        {
+            Lease lease;
+            if (npc != null && Active.TryGetValue(npc, out lease) && lease.Token == token) lease.EndMinute = endMinute;
+        }
+
+        internal static void Release(global::Npc npc, int token)
+        {
+            Lease lease;
+            if (token != 0 && !ReferenceEquals(npc, null) && Active.TryGetValue(npc, out lease) && lease.Token == token)
+            {
+                Active.Remove(npc);
+                Loader.SocialLeaseCount = Active.Count;
+            }
+        }
+
+        internal static void StopOwnedRoute(global::Npc npc, global::PathMovementController movement, global::Character.moveEvent route)
+        {
+            if (npc == null || MoveEnd == null || !ReferenceEquals(MoveEnd.GetValue(npc), route)) return;
+            MoveEnd.SetValue(npc, null);
+            if (movement != null && movement.state == global::PathMovementController.State.Move) movement.halt();
+        }
+
+        internal static void Reset()
+        {
+            Active.Clear();
+            Loader.SocialLeaseCount = 0;
+        }
+    }
+
     internal enum SocialDestination { NpcHome, PlayerHome, Park, Here }
     internal enum InvitationState { Traveling, Visiting, Finished, Canceled }
 
@@ -6743,6 +7366,7 @@ namespace ZhongShengMod
         internal readonly SocialDestination Destination;
         internal readonly Action<string> Notify;
         internal readonly bool Test, Remote;
+        internal int Lease, FinishBy;
         internal InvitationState State = InvitationState.Traveling;
 
         internal SocialInvitation(global::Player player, global::Npc npc, global::GameSceneManager manager,
@@ -6770,7 +7394,8 @@ namespace ZhongShengMod
         internal readonly global::GameScene ReturnTo;
         internal readonly bool PlayerIsHost;
         internal readonly int ExpiresAt;
-        internal bool ForcedExpiry, DepartureRequested;
+            internal bool ForcedExpiry, DepartureRequested;
+            internal int DepartureLease;
         internal string EndReason;
         internal float CheckDepartureAt;
 
@@ -6793,12 +7418,9 @@ namespace ZhongShengMod
     internal sealed class SocialCompanionManager
     {
         private const float WalkInterval = .8f;
-        private const float HeldTimer = 1200f;
         private const float DepartureGrace = 1.25f, DepartureTimeout = 10f;
         private static readonly FieldInfo MoveEnd = typeof(global::Character)
             .GetField("m_moveEndEvent", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo RandomTimer = typeof(global::Npc)
-            .GetField("m_randomActTimer", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly global::Goods.ActionConfig SitConfig = new global::Goods.ActionConfig
         {
             name = "坐",
@@ -6817,7 +7439,7 @@ namespace ZhongShengMod
             internal readonly Action<string> Notify;
             internal readonly SocialInvitation Invitation;
             internal readonly GuestVisitSession Visit;
-            internal readonly float OriginalTimer;
+            internal readonly int Lease;
             internal readonly HashSet<global::UserPlace> FailedSeats = new HashSet<global::UserPlace>();
             internal readonly List<SeatCandidate> Seats = new List<SeatCandidate>();
             internal float NextWalk, SeekSeatAt, SeatUntil, ArrivalUntil;
@@ -6828,11 +7450,11 @@ namespace ZhongShengMod
             internal Sprite MirroredIcon;
             internal global::Goods PlayerPlatform;
             internal global::UserPlace SharedSeat;
-            internal bool Resting, PlayerSitting, ScenePending, SaidCompanionLine, TimerHeld, MirroringSeated;
+            internal bool Resting, PlayerSitting, ScenePending, SaidCompanionLine, MirroringSeated;
 
             internal Companion(global::Player player, global::Npc npc, global::GameSceneManager manager,
                 global::GameScene scene, global::PathMovementController movement, Action<string> notify,
-                SocialInvitation invitation, GuestVisitSession visit)
+                SocialInvitation invitation, GuestVisitSession visit, int lease)
             {
                 Player = player;
                 Npc = npc;
@@ -6842,7 +7464,7 @@ namespace ZhongShengMod
                 Notify = notify;
                 Invitation = invitation;
                 Visit = visit;
-                OriginalTimer = RandomTimer == null ? 0f : (float)RandomTimer.GetValue(npc);
+                Lease = lease;
             }
         }
 
@@ -6922,26 +7544,7 @@ namespace ZhongShengMod
 
         internal static bool HasMandatoryDuty(global::Npc npc)
         {
-            if (npc.checkOnHardDutyWork()) return true;
-            global::Role.Action.TaskAction duty = npc.currentTaskAction;
-            if (duty != null)
-            {
-                switch (duty.specialType)
-                {
-                    case global::Role.Action.TaskAction.SpecialType.Lesson:
-                    case global::Role.Action.TaskAction.SpecialType.AutoSleep:
-                    case global::Role.Action.TaskAction.SpecialType.AutoCook:
-                    case global::Role.Action.TaskAction.SpecialType.AutoDine: return true;
-                }
-            }
-            return RequiredAction(npc.actController == null ? null : npc.actController.currentAct) ||
-                RequiredAction(npc.targetAct) || RequiredAction(npc.immediatelyAct);
-        }
-
-        private static bool RequiredAction(global::Role.Action.IAction action)
-        {
-            return action != null && (action.dutyData != null || action.Type == global::Role.Action.ActionType.Sleep ||
-                action.Type == global::Role.Action.ActionType.Lesson);
+            return SocialSchedule.HasMandatoryDuty(npc);
         }
 
         private static bool CanJoin(global::Npc npc)
@@ -6988,9 +7591,10 @@ namespace ZhongShengMod
         {
             var movement = npc.GetComponent<global::PathMovementController>();
             if (movement == null || MoveEnd == null) return false;
+            int lease = invitation == null ? SocialOccupancy.Acquire(npc, SocialPriority.Companion) : invitation.Lease;
+            if (!SocialOccupancy.Owns(npc, lease)) return false;
             End("那我先忙自己的啦。");
-            var companion = new Companion(player, npc, manager, scene, movement, notify, invitation, visit);
-            HoldTimer(companion);
+            var companion = new Companion(player, npc, manager, scene, movement, notify, invitation, visit, lease);
             _current = companion;
             Loader.ActiveCompanion = npc;
             manager.registerSceneEvent(null, OnPlayerSceneChanged);
@@ -7015,6 +7619,11 @@ namespace ZhongShengMod
                 if (!SceneReady(world, scene)) return;
                 GuestVisitSession visit = follow.Visit;
                 global::GameTime clock = global::GameWorld.Time;
+                if (follow.Invitation != null && SocialSchedule.Now >= follow.Invitation.FinishBy)
+                {
+                    End("我得留点时间赶回去，下次再一起玩。", visitReason: "返程余量");
+                    return;
+                }
                 if (visit != null && (visit.ForcedExpiry || clock.totalSecond >= visit.ExpiresAt))
                 {
                     End(visit.PlayerIsHost ? "时间到了，我该回去了。今天玩得挺开心！" :
@@ -7027,6 +7636,11 @@ namespace ZhongShengMod
                     End("我得先去忙了，改天再一起走。", visitReason: "必做日程");
                     return;
                 }
+                if (!SocialOccupancy.Owns(follow.Npc, follow.Lease))
+                {
+                    End(null, settle: false);
+                    return;
+                }
                 if (visit != null && !IsInHome(scene, visit.Invitation.Target))
                 {
                     End("我就送到这儿啦，下次再聚。", alwaysNotify: true, visitReason: "离开做客地点");
@@ -7035,7 +7649,6 @@ namespace ZhongShengMod
                 float now = Time.unscaledTime;
                 if (now < follow.NextWalk) return;
                 follow.NextWalk = now + WalkInterval;
-                HoldTimer(follow);
                 if (follow.ScenePending || !SameScene(follow.Player, follow.Npc, follow.Manager, scene))
                 {
                     if (!SyncScene(follow, scene)) return;
@@ -7048,13 +7661,6 @@ namespace ZhongShengMod
                 follow.NextWalk = Time.unscaledTime + 2f;
                 Debug.LogWarning("[ZSM] [同行] 暂缓寻路 " + error.GetType().Name + " " + error.Message);
             }
-        }
-
-        private static void HoldTimer(Companion follow)
-        {
-            if (RandomTimer == null || (float)RandomTimer.GetValue(follow.Npc) >= HeldTimer) return;
-            RandomTimer.SetValue(follow.Npc, HeldTimer);
-            follow.TimerHeld = true;
         }
 
         private void OnPlayerSceneChanged()
@@ -7385,7 +7991,10 @@ namespace ZhongShengMod
         {
             RestoreMirroredPose(follow);
             follow.MirroredAction = null;
-            if (IsUsingSharedAction(follow))
+            if (IsUsingSharedAction(follow) &&
+                (follow.Npc.actController.currentAct == null || follow.Npc.actController.currentAct == follow.SharedAction) &&
+                (follow.Npc.targetAct == null || follow.Npc.targetAct == follow.SharedAction) &&
+                (follow.Npc.immediatelyAct == null || follow.Npc.immediatelyAct == follow.SharedAction))
             {
                 follow.Npc.clearAllAct(global::Role.Action.ActionEndType.CharacterBreak);
                 follow.Npc.leaveGoods();
@@ -7518,15 +8127,14 @@ namespace ZhongShengMod
 
         private static void HaltOwnRoute(Companion follow)
         {
-            if (!OwnsRoute(follow)) return;
-            MoveEnd.SetValue(follow.Npc, null);
-            if (follow.Movement != null && follow.Movement.state == global::PathMovementController.State.Move) follow.Npc.halt();
+            SocialOccupancy.StopOwnedRoute(follow.Npc, follow.Movement, follow.FinishRoute);
         }
 
         internal void Reset()
         {
             End(null, settle: false);
             CancelTravel(_travel);
+            if (_departing != null) SocialOccupancy.Release(_departing.Invitation.Npc, _departing.DepartureLease);
             _departing = null;
         }
 
@@ -7536,6 +8144,7 @@ namespace ZhongShengMod
             if (follow == null) return;
             _current = null;
             Loader.ActiveCompanion = _travel == null ? null : _travel.Npc;
+            SocialOccupancy.Release(follow.Npc, follow.Lease);
             if (follow.Manager != null) follow.Manager.releaseSceneEvent(null, OnPlayerSceneChanged);
             try
             {
@@ -7544,8 +8153,6 @@ namespace ZhongShengMod
                     bool mandatory = HasMandatoryDuty(follow.Npc);
                     HaltOwnRoute(follow);
                     if (!mandatory && follow.Npc.actController != null) ReleaseSharedAction(follow);
-                    if (follow.TimerHeld && RandomTimer != null && (float)RandomTimer.GetValue(follow.Npc) > 0f)
-                        RandomTimer.SetValue(follow.Npc, follow.OriginalTimer);
                 }
             }
             catch (Exception e) { Debug.LogWarning("[ZSM] [同行] 收尾 " + e.GetType().Name + " " + e.Message); }
@@ -7553,6 +8160,8 @@ namespace ZhongShengMod
             if (follow.Visit != null && settle)
             {
                 _departing = follow.Visit;
+                _departing.DepartureLease = SocialOccupancy.Acquire(follow.Npc, SocialPriority.Companion,
+                    Time.unscaledTime + DepartureTimeout * 3f);
                 _departing.EndReason = visitReason ?? "结束";
                 _departing.CheckDepartureAt = Time.unscaledTime + DepartureGrace;
                 Debug.Log("[ZSM] [访客] 结束 NPC " + follow.Npc.cId + " · " + _departing.EndReason);
@@ -7588,6 +8197,7 @@ namespace ZhongShengMod
             SocialInvitation invitation = visit.Invitation;
             if (!SameWorld(invitation.Player, invitation.Manager) || invitation.Npc == null)
             {
+                SocialOccupancy.Release(invitation.Npc, visit.DepartureLease);
                 _departing = null;
                 return;
             }
@@ -7608,6 +8218,7 @@ namespace ZhongShengMod
             }
             catch (Exception error)
             {
+                SocialOccupancy.Release(invitation.Npc, visit.DepartureLease);
                 _departing = null;
                 invitation.Notify("做客已结束，离开时遇到问题。");
                 Debug.LogWarning("[ZSM] [访客] 离开失败 NPC " + invitation.Npc.cId + " · " + error.Message);
@@ -7624,6 +8235,11 @@ namespace ZhongShengMod
                 CompleteDeparture(visit, npcScene, "NPC");
                 return;
             }
+            if (SocialOccupancy.HoldsLeisure(npc) && !SocialOccupancy.Owns(npc, visit.DepartureLease))
+            {
+                CompleteDeparture(visit, npcScene, "其他会话接管");
+                return;
+            }
             if (visit.ReturnTo == null)
             {
                 CompleteDeparture(visit, npcScene, "同住角色恢复日程");
@@ -7632,23 +8248,10 @@ namespace ZhongShengMod
             global::GameScene destination = visit.ReturnTo;
             if (HasMandatoryDuty(npc))
             {
-                global::Role.Action.TaskAction task = npc.currentTaskAction;
-                global::GameScene scheduled = task == null || task.action == null ? null : task.action.PlaceInfo.scene;
-                if (scheduled == null && task != null && task.tempPlaceInfo != null) scheduled = task.tempPlaceInfo.scene;
-                if (IsDestination(scheduled, invitation.Manager) && !IsInHome(scheduled, invitation.Target))
-                {
-                    destination = scheduled;
-                    // Preserve a native route to a scheduled place outside the host's home.
-                    if (!visit.DepartureRequested)
-                    {
-                        visit.DepartureRequested = true;
-                        visit.CheckDepartureAt = Time.unscaledTime + DepartureTimeout;
-                        return;
-                    }
-                }
-                // Local meals and other tasks chosen during the visit do not extend it.
+                CompleteDeparture(visit, npcScene, "原生日程接管");
+                return;
             }
-            else if (!visit.DepartureRequested && npcScene == current && npc.isActiveAndEnabled)
+            if (!visit.DepartureRequested && npcScene == current && npc.isActiveAndEnabled)
             {
                 global::GameSceneGate gate = current.gateway;
                 foreach (global::GameSceneGate entry in current.sceneGates)
@@ -7674,6 +8277,7 @@ namespace ZhongShengMod
 
         private void CompleteDeparture(GuestVisitSession visit, global::GameScene destination, string guest)
         {
+            SocialOccupancy.Release(visit.Invitation.Npc, visit.DepartureLease);
             _departing = null;
             Debug.Log("[ZSM] [访客] 离开完成 NPC " + visit.Invitation.Npc.cId + " · " + visit.EndReason +
                 " · " + guest + " · 场景 " + (destination == null ? 0 : destination.sceneID) +
@@ -7724,9 +8328,8 @@ namespace ZhongShengMod
                 line = "白天再来坐坐吧。";
                 return false;
             }
-            End(null);
-            _travel = invite = new SocialInvitation(player, npc, manager, origin, target, destination, notify, test);
-            Loader.ActiveCompanion = npc;
+            if (!ReserveTravel(player, npc, manager, origin, target, destination, notify, test, false, out invite, ref line))
+                return false;
             line = target == origin ? "好呀，我们就在这儿一起待会儿。" : "好呀，我们这就出发！";
             Debug.Log("[ZSM] [邀约] 同意 NPC " + npc.cId + " · " + destination + " · " + origin.sceneID + " → " + target.sceneID);
             return true;
@@ -7747,11 +8350,10 @@ namespace ZhongShengMod
                 return false;
             }
             string busy = NpcSocial.SocialBusyReason(npc, allowOffscreen: true);
-            if (busy != null || NpcSocial.IsEngaged(npc))
+            if (busy != null)
             {
-                line = busy == "正在休息" ? "我准备休息了，明天再约吧。" :
-                    busy == "正在上课" || busy == "正在上班或上课" ? "我还在上课或工作，忙完再找你。" :
-                    "我手头还有事，晚点再约吧。";
+                SocialFreeWindow window = SocialSchedule.GetSocialFreeWindow(npc);
+                line = window.Busy ? window.Describe() : busy;
                 return false;
             }
             global::GameScene target = meeting ?? origin;
@@ -7771,11 +8373,34 @@ namespace ZhongShengMod
                 line = "白天再来坐坐吧。";
                 return false;
             }
-            End(null);
-            _travel = invite = new SocialInvitation(player, npc, manager, origin, target, destination, notify, false, remote: true);
-            Loader.ActiveCompanion = npc;
+            if (!ReserveTravel(player, npc, manager, origin, target, destination, notify, false, true, out invite, ref line))
+                return false;
             line = meeting != null ? "好啊，待会儿见！" : "好，我这就过来。";
             Debug.Log("[ZSM] [手机] 同意远程邀约 NPC " + npc.cId + " · " + npc._currentScene.sceneID + " → " + target.sceneID);
+            return true;
+        }
+
+        private bool ReserveTravel(global::Player player, global::Npc npc, global::GameSceneManager manager,
+            global::GameScene origin, global::GameScene target, SocialDestination destination, Action<string> notify,
+            bool test, bool remote, out SocialInvitation invite, ref string line)
+        {
+            invite = null;
+            int finishBy = int.MaxValue;
+            string conflict;
+            if (!test && !SocialSchedule.TryMeeting(player, npc, target, out finishBy, out conflict))
+            {
+                line = conflict;
+                return false;
+            }
+            if (IsFollowingPlayer(npc)) End(null);
+            int lease = SocialOccupancy.Acquire(npc, SocialPriority.Companion, endMinute: finishBy);
+            if (lease == 0) return false;
+            End(null);
+            _travel = invite = new SocialInvitation(player, npc, manager, origin, target, destination, notify, test, remote)
+            {
+                Lease = lease, FinishBy = finishBy
+            };
+            Loader.ActiveCompanion = npc;
             return true;
         }
 
@@ -7799,7 +8424,8 @@ namespace ZhongShengMod
 
         internal bool CanDepart(SocialInvitation visit)
         {
-            if (visit == null || visit != _travel || visit.State != InvitationState.Traveling) return false;
+            if (visit == null || visit != _travel || visit.State != InvitationState.Traveling ||
+                !SocialOccupancy.Owns(visit.Npc, visit.Lease) || !UpdateVisitWindow(visit)) return false;
             if (!visit.Remote) return SameScene(visit.Player, visit.Npc, visit.Manager, visit.Origin) && CanJoin(visit.Npc);
             return SameWorld(visit.Player, visit.Manager) && visit.Manager.currentScene == visit.Origin &&
                 visit.Npc != null && visit.Npc._currentScene != null && NpcSocial.SocialBusyReason(visit.Npc, allowOffscreen: true) == null;
@@ -7812,7 +8438,8 @@ namespace ZhongShengMod
             {
                 if (visit.Player == null || visit.Player != global::GameWorld.Player || visit.Npc == null ||
                     visit.Manager == null || visit.Manager != global::GameWorld.SceneManager ||
-                    visit.Manager.currentScene != visit.Target || HasMandatoryDuty(visit.Npc)) return false;
+                    visit.Manager.currentScene != visit.Target || !SocialOccupancy.Owns(visit.Npc, visit.Lease) ||
+                    !UpdateVisitWindow(visit)) return false;
                 global::Npc npc = visit.Npc;
                 bool homeVisit = IsHomeVisit(visit.Destination);
                 global::GameTime clock = global::GameWorld.Time;
@@ -7839,7 +8466,8 @@ namespace ZhongShengMod
                     CancelTravel(visit);
                     try
                     {
-                        if (visit.Npc != null && visit.Npc._currentScene == visit.Target && visit.NpcOrigin != null &&
+                        if (visit.Npc != null && !SocialOccupancy.HoldsLeisure(visit.Npc) &&
+                            visit.Npc._currentScene == visit.Target && visit.NpcOrigin != null &&
                             visit.NpcOrigin != visit.Target && !HasMandatoryDuty(visit.Npc)) visit.Npc.setCurrentScene(visit.NpcOrigin, true);
                     }
                     catch (Exception error) { Debug.LogWarning("[ZSM] [邀约] 恢复 NPC 位置 " + error.Message); }
@@ -7858,11 +8486,27 @@ namespace ZhongShengMod
             return IsDestination(home, visit.Manager) ? home : null;
         }
 
+        private static bool UpdateVisitWindow(SocialInvitation visit)
+        {
+            if (visit.Test) return true;
+            int finishBy;
+            string reason;
+            if (!SocialSchedule.TryMeeting(visit.Player, visit.Npc, visit.Target, out finishBy, out reason))
+            {
+                Debug.Log("[ZSM] [邀约] 日程取消 NPC " + visit.Npc.cId + " · " + reason);
+                return false;
+            }
+            visit.FinishBy = Math.Min(visit.FinishBy, finishBy);
+            SocialOccupancy.SetDeadline(visit.Npc, visit.Lease, visit.FinishBy);
+            return SocialSchedule.Now < visit.FinishBy;
+        }
+
         internal void CancelTravel(SocialInvitation visit)
         {
             if (visit == null || _travel != visit) return;
             visit.State = InvitationState.Canceled;
             _travel = null;
+            SocialOccupancy.Release(visit.Npc, visit.Lease);
             Loader.ActiveCompanion = _current == null ? null : _current.Npc;
         }
 
@@ -7896,9 +8540,11 @@ namespace ZhongShengMod
             internal readonly global::Npc Npc;
             internal readonly float Favor;
             internal readonly bool Family;
-            internal readonly string Display, Name, Relation, Location;
+            internal readonly string Name, Relation, Location;
+            private readonly string _title;
             internal readonly int Avatar;
             internal bool Available;
+            internal string Display, Availability;
             internal Contact(global::Npc npc, SocialIdentity relation, float favor, string scene)
             {
                 Npc = npc;
@@ -7909,13 +8555,18 @@ namespace ZhongShengMod
                 Location = scene;
                 int ageGroup = npc.Info.Age < 12 ? 0 : npc.Info.Age < 18 ? 1 : 2;
                 Avatar = ageGroup * 2 + (npc.Info.Gender ? 1 : 0);
-                Display = Name + "　" + Relation + "　好感 " + favor.ToString("0.00", CultureInfo.InvariantCulture) + "\n" + Location;
+                _title = Name + "　" + Relation + "　好感 " + favor.ToString("0.00", CultureInfo.InvariantCulture) + "\n" + Location;
                 RefreshAvailability();
             }
 
             internal void RefreshAvailability()
             {
-                Available = Npc != null && Npc._currentScene != null && NpcSocial.SocialBusyReason(Npc, allowOffscreen: true) == null;
+                SocialFreeWindow window = SocialSchedule.GetSocialFreeWindow(Npc);
+                string busy = Npc != null && Npc._currentScene != null ? NpcSocial.SocialBusyReason(Npc, allowOffscreen: true) : "当前不在场";
+                Available = !window.Busy && busy == null && !SocialOccupancy.HoldsLeisure(Npc);
+                Availability = busy == "当前不在场" ? busy : window.Busy ? window.Describe() :
+                    busy ?? (Available ? window.Describe() : "正在和别人相处");
+                Display = _title + "\n" + Availability;
             }
         }
 
@@ -8067,7 +8718,7 @@ namespace ZhongShengMod
 
         internal bool ReceiveInvitation(global::Npc npc)
         {
-            if (npc == null) return false;
+            if (npc == null || SocialOccupancy.HoldsLeisure(npc)) return false;
             foreach (Message existing in Messages)
                 if (existing.Npc == npc && existing.Invitation) return false;
             if (MeetingPlaces.Count == 0) RefreshMeetingPlaces();
@@ -8090,6 +8741,9 @@ namespace ZhongShengMod
             {
                 Place place = MeetingPlaces[(start + i) % MeetingPlaces.Count];
                 if (!SocialCompanionManager.CanNpcMeetAt(Owner, npc, manager, place.Scene)) continue;
+                int finish;
+                string conflict;
+                if (!SocialSchedule.TryMeeting(Owner, npc, place.Scene, out finish, out conflict)) continue;
                 if (place.Scene != _lastProposedPlace && place.Scene != manager.currentScene) return place;
                 if (fallback == null || fallback.Scene == _lastProposedPlace) fallback = place;
             }
@@ -8124,6 +8778,8 @@ namespace ZhongShengMod
             public float StartDistance;
             public float StartedAt;
             public bool SawMovement;
+            internal int Lease;
+            internal readonly global::Character.moveEvent Route = delegate { };
 
             public Interaction(global::Player player, global::GameScene scene, global::Npc npc, InteractionKind kind, bool test)
             {
@@ -8138,9 +8794,7 @@ namespace ZhongShengMod
         public static bool Enabled = true;
         private const float CloseFavor = 4f;
         private const float ApproachTimeout = 15f;
-        private const float ApproachLeisureDelay = 1200f;
         private const string GiftItemId = "mvp13";
-        private static readonly FieldInfo RandomActionTimer = typeof(global::Npc).GetField("m_randomActTimer", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly Dictionary<int, float> CooldownUntil = new Dictionary<int, float>();
         private static readonly List<int> ExpiredCooldowns = new List<int>();
         private static readonly string[] Friendly = { "我正想找你说说话呢。", "你今天过得怎么样？", "有空的话，陪我聊一会儿吧。", "刚才还在想你会不会来。", "这几天有什么好玩的事吗？", "你慢慢说，我听着呢。" };
@@ -8155,10 +8809,6 @@ namespace ZhongShengMod
             return true;
         }
 
-        private static readonly FieldInfo SceneChoiceTimer = typeof(global::Npc)
-            .GetField("_changeSceneTimer", BindingFlags.Instance | BindingFlags.NonPublic);
-        private static readonly FieldInfo SocialRoute = typeof(global::Character)
-            .GetField("m_moveEndEvent", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly RuleDialogueProvider AmbientLines = new RuleDialogueProvider();
         private static readonly List<global::Npc> Available = new List<global::Npc>(20);
         private static global::Player _socialOwner;
@@ -8177,43 +8827,28 @@ namespace ZhongShengMod
             internal readonly global::Npc Npc;
             internal readonly global::PathMovementController Movement;
             internal readonly global::Character.moveEvent Route = delegate { };
-            private readonly float _randomTimer;
-            private readonly int _sceneTimer;
-            private readonly bool _heldRandom, _heldScene;
+            private readonly int _lease;
+            internal bool Held { get { return SocialOccupancy.Owns(Npc, _lease); } }
 
-            internal TalkHold(global::Npc npc)
+            internal TalkHold(global::Npc npc, float now)
             {
                 Npc = npc;
                 Movement = npc.GetComponent<global::PathMovementController>();
-                if (RandomActionTimer != null)
-                {
-                    _randomTimer = (float)RandomActionTimer.GetValue(npc);
-                    _heldRandom = _randomTimer < ApproachLeisureDelay;
-                    if (_heldRandom) RandomActionTimer.SetValue(npc, ApproachLeisureDelay);
-                }
-                if (SceneChoiceTimer != null)
-                {
-                    _sceneTimer = (int)SceneChoiceTimer.GetValue(npc);
-                    _heldScene = _sceneTimer < 180;
-                    if (_heldScene) SceneChoiceTimer.SetValue(npc, 180);
-                }
+                SocialFreeWindow window = SocialSchedule.GetSocialFreeWindow(npc);
+                if (window.MinutesLeft >= 3)
+                    _lease = SocialOccupancy.Acquire(npc, SocialPriority.Ambient, now + 25f,
+                        window.Until == int.MaxValue ? int.MaxValue : window.Until - 1);
             }
 
             internal void HaltOwnWalk()
             {
-                if (Npc == null || SocialRoute == null || !ReferenceEquals(SocialRoute.GetValue(Npc), Route)) return;
-                SocialRoute.SetValue(Npc, null);
-                if (Movement != null && Movement.state == global::PathMovementController.State.Move) Npc.halt();
+                SocialOccupancy.StopOwnedRoute(Npc, Movement, Route);
             }
 
             internal void Release()
             {
-                if (Npc == null) return;
                 HaltOwnWalk();
-                if (_heldRandom && (float)RandomActionTimer.GetValue(Npc) >= ApproachLeisureDelay - 30f)
-                    RandomActionTimer.SetValue(Npc, _randomTimer);
-                if (_heldScene && (int)SceneChoiceTimer.GetValue(Npc) >= 150)
-                    SceneChoiceTimer.SetValue(Npc, _sceneTimer);
+                SocialOccupancy.Release(Npc, _lease);
             }
         }
 
@@ -8276,6 +8911,7 @@ namespace ZhongShengMod
             _socialScene = null;
             _recentSpeaker = null;
             _testRequest = null;
+            ReleaseApproach(_approach);
             _approach = null;
             CooldownUntil.Clear();
         }
@@ -8287,6 +8923,11 @@ namespace ZhongShengMod
 
         internal static void ConsumeOffer()
         {
+            if (_offered != null && _proactive != null)
+            {
+                _proactive.Release();
+                _proactive = null;
+            }
             _offered = null;
             _offerUntil = 0f;
         }
@@ -8305,9 +8946,7 @@ namespace ZhongShengMod
 
         internal static bool IsEngaged(global::Npc npc)
         {
-            return (_ambient != null && (_ambient.First.Npc == npc || _ambient.Other.Npc == npc)) ||
-                (_proactive != null && _proactive.Npc == npc) || OfferedNpc == npc ||
-                (_approach != null && _approach.Npc == npc);
+            return SocialOccupancy.HoldsLeisure(npc);
         }
 
         private static void TickNpcToNpcAmbient(global::GameScene scene, float now)
@@ -8316,7 +8955,7 @@ namespace ZhongShengMod
             {
                 TalkPair pair = _ambient;
                 global::Npc left = pair.First.Npc, right = pair.Other.Npc;
-                if (!AvailableInScene(left, scene) || !AvailableInScene(right, scene))
+                if (!pair.First.Held || !pair.Other.Held || !AvailableInScene(left, scene) || !AvailableInScene(right, scene))
                 {
                     global::Npc busy = left != null && SocialCompanionManager.HasMandatoryDuty(left) ? left :
                         right != null && SocialCompanionManager.HasMandatoryDuty(right) ? right : null;
@@ -8378,9 +9017,9 @@ namespace ZhongShengMod
 
         private static bool StartAmbient(global::Npc lead, global::Npc partner, float now)
         {
-            var first = new TalkHold(lead);
-            var other = new TalkHold(partner);
-            if (!WalkIntoTalkRange(first, partner))
+            var first = new TalkHold(lead, now);
+            var other = new TalkHold(partner, now);
+            if (!first.Held || !other.Held || !WalkIntoTalkRange(first, partner))
             {
                 first.Release();
                 other.Release();
@@ -8418,29 +9057,35 @@ namespace ZhongShengMod
             }
             if (_offered != null)
             {
-                if (now >= _offerUntil || !AvailableInScene(_offered, scene) || _offered.getDistance(player) > 1.5f)
+                if (now >= _offerUntil || _proactive == null || !_proactive.Held ||
+                    !AvailableInScene(_offered, scene) || _offered.getDistance(player) > 1.5f)
                     ConsumeOffer();
                 return;
             }
             if (_proactive != null)
             {
                 global::Npc npc = _proactive.Npc;
-                if (!AvailableInScene(npc, scene) || !host.CanProactivelySpeak(npc) || now >= _offerUntil)
+                if (!_proactive.Held || !AvailableInScene(npc, scene) || !host.CanProactivelySpeak(npc) || now >= _offerUntil)
                 {
                     FinishProactive();
                     return;
                 }
                 float distance = npc.getDistance(player);
                 if (distance < 0f || distance > 1.5f) return;
-                _proactive.Release();
-                _proactive = null;
+                _proactive.HaltOwnWalk();
                 if (npc.roleAnim != null) npc.roleAnim.setFlip(npc.transform.position.x > player.transform.position.x);
-                if (!npc.say(_proactiveLine, 6)) return;
+                SocialFreeWindow window = SocialSchedule.GetSocialFreeWindow(npc);
+                string line = window.Kind == SocialTimeKind.Recess
+                    ? "课间还有 " + window.MinutesLeft + " 分钟。" + _proactiveLine
+                    : window.Kind == SocialTimeKind.AfterSchool ? "放学了。" + _proactiveLine :
+                      window.Kind == SocialTimeKind.RestDay ? "今天休息。" + _proactiveLine : _proactiveLine;
+                if (!npc.say(line, 6)) { FinishProactive(); return; }
                 _offered = npc;
                 _offerUntil = now + 13f;
                 _recentSpeaker = npc;
                 _recentOfferUntil = now + 22f;
-                Debug.Log("[ZSM] [NPC搭话] 到达　NPC " + npc.cId + " · 场景 " + scene.sceneID);
+                Debug.Log("[ZSM] [NPC搭话] 到达　NPC " + npc.cId + " · 场景 " + scene.sceneID +
+                    " · " + window.Describe());
                 return;
             }
             if (now < _nextProactive) return;
@@ -8463,8 +9108,8 @@ namespace ZhongShengMod
 
         private static bool StartProactive(global::Npc npc, global::Player player, float now, string line)
         {
-            var speaker = new TalkHold(npc);
-            if (!WalkIntoTalkRange(speaker, player))
+            var speaker = new TalkHold(npc, now);
+            if (!speaker.Held || !WalkIntoTalkRange(speaker, player))
             {
                 speaker.Release();
                 CooldownUntil[npc.GetInstanceID()] = now + 16f;
@@ -8505,7 +9150,8 @@ namespace ZhongShengMod
                  player.motionController.motionType == global::Role.MotionType.SitDown) &&
                 IdleAction(player.actController == null ? null : player.actController.currentAct) &&
                 IdleAction(player.targetAct) && IdleAction(player.immediatelyAct) &&
-                !Walking(player.GetComponent<global::PathMovementController>());
+                !Walking(player.GetComponent<global::PathMovementController>()) &&
+                SocialSchedule.GetSocialFreeWindow(player).MinutesLeft >= 3;
         }
 
         private static bool IdleAction(global::Role.Action.IAction act)
@@ -8536,7 +9182,8 @@ namespace ZhongShengMod
                 if (result.Count >= 20) break;
                 if (!AvailableInScene(npc, scene) || IsEngaged(npc) || CooldownUntil.ContainsKey(npc.GetInstanceID()) ||
                     !IdleAction(CurrentAction(npc)) || !IdleAction(npc.targetAct) || !IdleAction(npc.immediatelyAct) ||
-                    Walking(npc.GetComponent<global::PathMovementController>())) continue;
+                    Walking(npc.GetComponent<global::PathMovementController>()) ||
+                    SocialSchedule.GetSocialFreeWindow(npc).MinutesLeft < 3) continue;
                 result.Add(npc);
             }
         }
@@ -8658,7 +9305,6 @@ namespace ZhongShengMod
         private static string ApproachBlocker(global::Npc npc, global::PathMovementController movement)
         {
             if (movement == null || !npc.canDoAct) return "当前不能移动";
-            if (RandomActionTimer == null) return "当前版本无法协调 NPC 的随机行动";
             global::Role.Action.TaskAction task = npc.currentTaskAction;
             if (task != null && !task.randomAction && task.specialType != global::Role.Action.TaskAction.SpecialType.MoveScene)
                 return "正在执行日程，走近后再互动";
@@ -8682,12 +9328,19 @@ namespace ZhongShengMod
             global::Npc npc = request.Npc;
             float distance = request.Player.getDistance(npc);
             if (distance < 0f) return;
+            request.Lease = SocialOccupancy.Acquire(npc, SocialPriority.Dialogue, now + ApproachTimeout);
+            if (request.Lease == 0)
+            {
+                FailApproach(request, host, now, "当前已有优先会话");
+                return;
+            }
             if (distance <= talk)
             {
                 if (request.Kind == InteractionKind.Approach)
                     host.ReportSocial(NameOf(npc) + " 已在交谈范围内（距离 " + distance.ToString("0.0") + "），拉开距离后再试", request.Test);
                 else
                     FinishInteraction(request, host, now);
+                ReleaseApproach(request);
                 return;
             }
 
@@ -8714,14 +9367,12 @@ namespace ZhongShengMod
             request.StartDistance = distance;
             request.StartedAt = now;
             // A positive moveTo result can still leave the movement controller idle.
-            int result = npc.moveTo(request.Player.transform.position, null, false);
+            int result = npc.moveTo(request.Player.transform.position, request.Route, false);
             if (result <= 0)
             {
                 FailApproach(request, host, now, "寻路未开始（moveTo=" + result + "）");
                 return;
             }
-            float delay = (float)RandomActionTimer.GetValue(npc);
-            if (delay < ApproachLeisureDelay) RandomActionTimer.SetValue(npc, ApproachLeisureDelay);
             _approach = request;
             host.ReportSocial(NameOf(npc) + " 已请求寻路（距离 " + distance.ToString("0.0") + "）"
                 + (leisure ? "，结束普通休闲动作" : ""), request.Test);
@@ -8729,7 +9380,7 @@ namespace ZhongShengMod
 
         private static void WatchApproach(Interaction request, ModHost host, float now, float talk)
         {
-            if (request.Movement == null)
+            if (request.Movement == null || !SocialOccupancy.Owns(request.Npc, request.Lease))
             {
                 FailApproach(request, host, now, "寻路组件已卸载");
                 return;
@@ -8750,6 +9401,7 @@ namespace ZhongShengMod
                 _approach = null;
                 host.ReportSocial(NameOf(npc) + " 已靠近（距离 " + request.StartDistance.ToString("0.0") + " → " + distance.ToString("0.0") + "）", request.Test);
                 FinishInteraction(request, host, now);
+                ReleaseApproach(request);
                 return;
             }
 
@@ -8770,9 +9422,17 @@ namespace ZhongShengMod
             FailApproach(request, host, now, "移动结束，未到交谈范围（距离 " + distance.ToString("0.0") + "）");
         }
 
+        private static void ReleaseApproach(Interaction request)
+        {
+            if (request == null) return;
+            SocialOccupancy.StopOwnedRoute(request.Npc, request.Movement, request.Route);
+            SocialOccupancy.Release(request.Npc, request.Lease);
+        }
+
         private static void FailApproach(Interaction request, ModHost host, float now, string reason)
         {
             _approach = null;
+            ReleaseApproach(request);
             if (request.Npc != null)
             {
                 int id = request.Npc.GetInstanceID();

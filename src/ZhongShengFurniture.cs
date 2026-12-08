@@ -34,6 +34,8 @@ namespace ZhongShengFurniture
             .GetField("m_isMouseDown", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo SceneHold = typeof(TouchEventManager)
             .GetField("m_holdTimer", BindingFlags.Instance | BindingFlags.NonPublic);
+        private static readonly FieldInfo MoveEnd = typeof(Character)
+            .GetField("m_moveEndEvent", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly object NoPress = false, NoHold = 0f;
         private const int PianoGoodsId = 2067, ManualRewardNotes = 24, PageSize = 4;
         private const double ScheduleLead = .105;
@@ -43,8 +45,8 @@ namespace ZhongShengFurniture
         private readonly Vector3[] _corners = new Vector3[4];
         private readonly System.Random _variation = new System.Random();
         private readonly CanonNotes _canon = new CanonNotes();
-        private readonly List<Npc> _audience = new List<Npc>(4);
-        private readonly HashSet<Npc> _heard = new HashSet<Npc>();
+        private readonly List<Listener> _audience = new List<Listener>(4);
+        private readonly HashSet<Npc> _invited = new HashSet<Npc>();
         private readonly bool[] _lit = new bool[PianoNote.Count];
         private readonly Rect[] _keys = new Rect[PianoNote.Count];
         private readonly Choice[] _choices = new Choice[16];
@@ -78,6 +80,36 @@ namespace ZhongShengFurniture
         private int _playedNotes;
         private Texture2D _noteTexture;
         private Sprite _noteIcon;
+        private static Func<Npc, int> _holdAudience;
+        private static Func<Npc, int, int> _audienceStatus;
+        private static Action<Npc, int> _releaseAudience;
+        private static bool _audienceBridgeChecked;
+
+        private sealed class Listener
+        {
+            internal readonly Npc Npc;
+            internal readonly PathMovementController Movement;
+            internal readonly Character.moveEvent Route = delegate { };
+            internal readonly int Token;
+            internal readonly float ArriveBy;
+            internal float ArrivedAt, StayUntil;
+            internal bool Arrived;
+
+            internal Listener(Npc npc, int token, float now)
+            {
+                Npc = npc;
+                Movement = npc.GetComponent<PathMovementController>();
+                Token = token;
+                ArriveBy = now + 8f;
+            }
+
+            internal void StopOwnWalk()
+            {
+                if (Npc == null || MoveEnd == null || !ReferenceEquals(MoveEnd.GetValue(Npc), Route)) return;
+                MoveEnd.SetValue(Npc, null);
+                if (Movement != null && Movement.state == PathMovementController.State.Move) Movement.halt();
+            }
+        }
 
         private enum Operation { None, Furniture, Close, Free, Library, Lower, Higher, Previous, Next, Reload, Stop, Song }
 
@@ -603,8 +635,7 @@ namespace ZhongShengFurniture
             _performance = null;
             _isCanon = false;
             _canon.Reset();
-            _audience.Clear();
-            _heard.Clear();
+            ReleaseAudience("演奏停止", false);
             if (_synth != null) _synth.Stop();
             Array.Clear(_lit, 0, _lit.Length);
         }
@@ -635,6 +666,25 @@ namespace ZhongShengFurniture
             return movement == null || movement.state == PathMovementController.State.Idle;
         }
 
+        private static void BindAudience()
+        {
+            if (_audienceBridgeChecked) return;
+            _audienceBridgeChecked = true;
+            foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
+            {
+                if (assembly.GetName().Name != "ZhongShengMod") continue;
+                Type loader = assembly.GetType("ZhongShengMod.Loader");
+                if (loader == null) return;
+                MethodInfo hold = loader.GetMethod("HoldPianoAudience"), status = loader.GetMethod("PianoAudienceStatus"),
+                    release = loader.GetMethod("ReleasePianoAudience");
+                if (hold == null || status == null || release == null) return;
+                _holdAudience = (Func<Npc, int>)Delegate.CreateDelegate(typeof(Func<Npc, int>), hold);
+                _audienceStatus = (Func<Npc, int, int>)Delegate.CreateDelegate(typeof(Func<Npc, int, int>), status);
+                _releaseAudience = (Action<Npc, int>)Delegate.CreateDelegate(typeof(Action<Npc, int>), release);
+                return;
+            }
+        }
+
         private void StartCanon()
         {
             float now = Time.unscaledTime;
@@ -642,46 +692,121 @@ namespace ZhongShengFurniture
             _isCanon = true;
             _lastCanon = _canonStarted = now;
             _nextAudienceCheck = now;
-            _audience.Clear();
-            _heard.Clear();
+            _invited.Clear();
+            BindAudience();
+            InviteAudience(now);
+            Debug.Log("[ZSF] Canon cue · listeners=" + _audience.Count + " · shared=" + (_holdAudience != null));
+        }
+
+        private void InviteAudience(float now)
+        {
             Vector2 piano = PianoPosition(_piano);
-            for (int pass = 0; pass < 2 && _audience.Count < 4; pass++)
+            for (int pass = 0; pass < 2 && _invited.Count < 4; pass++)
             {
                 foreach (Npc npc in _scene.currentNpcSet)
                 {
-                    if (_audience.Count >= 4) break;
-                    if (!CanListen(npc)) continue;
+                    if (_invited.Count >= 4) break;
+                    if (_invited.Contains(npc) || !CanListen(npc)) continue;
                     bool family = _player.Info.Family != null && _player.Info.Family == npc.Info.Family;
                     if ((pass == 0) != family || (Feet(npc) - piano).sqrMagnitude > 12f * 12f) continue;
-                    _audience.Add(npc);
+                    int token = _holdAudience == null ? -1 : _holdAudience(npc);
+                    if (token == 0) continue;
+                    var listener = new Listener(npc, token, now);
+                    _audience.Add(listener);
+                    int position = _invited.Count;
+                    _invited.Add(npc);
+                    if (!NearPiano(npc, piano))
+                    {
+                        float side = (position & 1) == 0 ? 1f : -1f;
+                        Vector2 spot = piano + new Vector2(side * (1f + .8f * (position / 2)), .33f);
+                        Vector2 floor = spot;
+                        if (listener.Movement == null || Map.instance == null ||
+                            !Map.instance.getVerticalLineIntersection(spot, ref floor) || Mathf.Abs(floor.y - piano.y) >= .55f ||
+                            npc.moveTo(floor + new Vector2(0, .025f), listener.Route) < 0)
+                        {
+                            RemoveListener(_audience.Count - 1, "寻路失败", false);
+                            continue;
+                        }
+                    }
+                    Debug.Log("[ZSF] [围观] 邀请 NPC " + npc.cId + (family ? " · 家人" : ""));
                 }
             }
-            Map map = Map.instance;
-            for (int i = 0; i < _audience.Count; i++)
-            {
-                Npc npc = _audience[i];
-                Vector2 spot = piano + new Vector2(1.0f + .8f * (i / 2), .33f);
-                if ((i & 1) != 0) spot.x = piano.x - (spot.x - piano.x);
-                Vector2 floor = spot;
-                if ((Feet(npc) - piano).sqrMagnitude > 2.2f * 2.2f && map != null &&
-                    map.getVerticalLineIntersection(spot, ref floor) && Mathf.Abs(floor.y - piano.y) < .55f)
-                    npc.moveTo(floor + new Vector2(0, .025f));
-            }
-            Debug.Log("[ZSF] Canon cue · listeners=" + _audience.Count);
+        }
+
+        private static bool NearPiano(Npc npc, Vector2 piano)
+        {
+            Vector2 offset = Feet(npc) - piano;
+            return Mathf.Abs(offset.y) < .9f && offset.sqrMagnitude <= 2.9f * 2.9f;
         }
 
         private void ObserveAudience(float now)
         {
             if (now < _nextAudienceCheck) return;
             _nextAudienceCheck = now + .24f;
+            if (_invited.Count < 4 && now - _canonStarted < 6f) InviteAudience(now);
             Vector2 piano = PianoPosition(_piano);
-            foreach (Npc npc in _audience)
+            for (int i = _audience.Count - 1; i >= 0; i--)
             {
-                if (npc == null || npc.locatedScene != _scene || !npc.isActiveAndEnabled || npc.onChat ||
-                    (Feet(npc) - piano).sqrMagnitude > 2.9f * 2.9f || !_heard.Add(npc)) continue;
+                Listener listener = _audience[i];
+                Npc npc = listener.Npc;
+                if (npc == null || npc.locatedScene != _scene || !npc.isActiveAndEnabled)
+                {
+                    RemoveListener(i, "离开场景", false);
+                    continue;
+                }
+                int status = listener.Token > 0 ? _audienceStatus(npc, listener.Token) : npc.checkOnHardDutyWork() ? 2 : 1;
+                if (status != 1 || npc.onChat || npc.chatTarget != null)
+                {
+                    RemoveListener(i, status == 2 ? "硬日程接管" : "其他会话接管", false);
+                    continue;
+                }
+                if (listener.Arrived)
+                {
+                    if (now >= listener.StayUntil) RemoveListener(i, "驻足到期", true);
+                    else if (!NearPiano(npc, piano)) RemoveListener(i, "离开站位", false);
+                    continue;
+                }
+                if (!NearPiano(npc, piano))
+                {
+                    if (now >= listener.ArriveBy) RemoveListener(i, "未按时到达", false);
+                    continue;
+                }
+                listener.StopOwnWalk();
+                listener.Arrived = true;
+                listener.ArrivedAt = now;
+                listener.StayUntil = now + 20f;
+                if (npc.roleAnim != null) npc.roleAnim.setFlip(npc.transform.position.x > piano.x);
                 if (npc.thinker != null) npc.think(MusicIcon(), 3.8f);
                 npc.say("这段好听，我站这儿听一会儿。", 5);
+                Debug.Log("[ZSF] [围观] 到达 NPC " + npc.cId + " · 驻足 20 秒");
             }
+        }
+
+        private void RemoveListener(int index, string reason, bool applause)
+        {
+            Listener listener = _audience[index];
+            _audience.RemoveAt(index);
+            Npc npc = listener.Npc;
+            bool stillListening = npc != null && (listener.Token <= 0 || _audienceStatus(npc, listener.Token) == 1);
+            listener.StopOwnWalk();
+            if (listener.Token > 0) _releaseAudience(npc, listener.Token);
+            if (npc == null) return;
+            Thinker thinker = npc.thinker;
+            if (_noteIcon != null && thinker != null && thinker.thinkImage != null && thinker.thinkImage.sprite == _noteIcon)
+            {
+                thinker.closeThinkBox();
+                if (thinker.targetThinkBox != null && thinker.targetThinkBox.activeSelf) thinker.bkgBox.SetActive(true);
+            }
+            if (applause && stillListening && listener.Arrived && npc.isActiveAndEnabled && npc.locatedScene == _scene && CanListen(npc))
+                npc.say("好听！下次还来听你弹。", 5);
+            string stayed = listener.Arrived ? (Time.unscaledTime - listener.ArrivedAt).ToString("0.0", CultureInfo.InvariantCulture) : "0";
+            Debug.Log("[ZSF] [围观] 释放 NPC " + npc.cId + " · " + reason + " · 停留 " + stayed + " 秒");
+        }
+
+        private void ReleaseAudience(string reason, bool applause)
+        {
+            for (int i = _audience.Count - 1; i >= 0; i--) RemoveListener(i, reason, applause);
+            _invited.Clear();
         }
 
         private void FinishCanon()
@@ -694,13 +819,11 @@ namespace ZhongShengFurniture
                 if (npc == null || npc.locatedScene != _scene || !npc.isActiveAndEnabled) continue;
                 npc.Info.FeelingValue.addValue(4);
                 _player.Info.Interpersonal.addFavorValue(npc, .04f, true, false);
-                if (_heard.Contains(npc) && CanListen(npc)) npc.say("好听！再来一段吧！", 6);
                 count++;
             }
             _status = "这首曲子……怎么感觉整个世界都在跟着循环？";
             _player.say(_status, 8);
-            _audience.Clear();
-            _heard.Clear();
+            ReleaseAudience("曲终", true);
             Debug.Log("[ZSF] Canon settled · scene actors=" + count);
         }
 
