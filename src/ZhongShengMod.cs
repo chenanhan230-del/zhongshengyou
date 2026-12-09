@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
@@ -23,7 +24,7 @@ namespace ZhongShengMod
 {
     public static class Loader
     {
-        public const string Version = "v0.1.3-alpha";
+        public const string Version = "v0.1.4-alpha";
         private static ModHost _host;
         internal static global::Npc ActiveCompanion;
 
@@ -101,6 +102,12 @@ namespace ZhongShengMod
         {
             SocialOccupancy.Release(npc, token);
         }
+
+        public static void ReportPlayerHighlight(global::Player player, string action, int strength)
+        {
+            if (_host != null && player == global::GameWorld.Player)
+                AffinityGraph.PlayerHighlight(player, action, strength);
+        }
     }
 
     [DefaultExecutionOrder(-1000)]
@@ -114,7 +121,7 @@ namespace ZhongShengMod
         private const float FpsSampleSeconds = 0.5f;
         private const float DeleteConfirmationSeconds = 3f;
         private static readonly Color DeleteConfirmationColor = new Color(1f, 0.35f, 0.35f);
-        private static readonly string[] Tabs = { "角色属性", "NPC 关系", "时间控制", "事件触发", "存档", "场景传送" };
+        private static readonly string[] Tabs = { "角色属性", "NPC 关系", "时间控制", "事件触发", "存档", "场景传送", "涌现社交调试" };
         private static readonly FieldInfo ScenePress = typeof(global::TouchEventManager)
             .GetField("m_isMouseDown", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo SceneHold = typeof(global::TouchEventManager)
@@ -428,6 +435,8 @@ namespace ZhongShengMod
             {
                 _companions.Tick(this, socialUiBusy);
                 try { NpcSocial.Tick(this, socialUiBusy); } catch (Exception e) { Debug.Log("[ZSM] social " + e); }
+                try { AffinityGraph.Tick(socialUiBusy); }
+                catch (Exception e) { Debug.LogWarning("[ZSM] [涌现社交] 后台评估 " + e.GetType().Name); }
             }
         }
 
@@ -440,8 +449,11 @@ namespace ZhongShengMod
         private Rect GmButtonRect()
         {
             float y = Screen.height * .42f;
-            if (_dialogue != null) y = Mathf.Max(y, _profileCard.yMax + 14f * SocialUnit);
-            return new Rect(14f, y, 176f, 104f);
+            const float width = 176f, height = 104f;
+            if (_dialogue == null) return new Rect(14f, y, width, height);
+            float below = Mathf.Max(y, _profileCard.yMax + 14f * SocialUnit);
+            if (below + height <= Screen.height * .90f) return new Rect(14f, below, width, height);
+            return new Rect(_profileCard.xMax + 14f * SocialUnit, Mathf.Max(y, _profileCard.yMax - height), width, height);
         }
 
         private static Rect PanelRect()
@@ -1289,6 +1301,7 @@ namespace ZhongShengMod
         private bool _showManualProbeError;
         private string _aiSettingsNotice;
         private GUIContent _aiDiagnostic;
+        private string _diagnosticTitle;
         private float _diagnosticScroll, _diagnosticMaxScroll;
         private TouchScreenKeyboard _freeKeyboard;
         private float _keyboardOpened, _nextKeyboardRead, _keyboardTuneAt;
@@ -1301,6 +1314,10 @@ namespace ZhongShengMod
         private HashSet<int> _greeted = new HashSet<int>();
         private static readonly string[] StrangerRefusals = { "我们不熟吧？", "我不认识你啊。", "你是谁？", "我现在不太想聊。" };
         private static readonly DialogueTopic GreetingTopic = new DialogueTopic("greeting", "打招呼", DialogueGroup.Daily, DialogueTheme.Day);
+        private static readonly DialogueTopic GossipTopic = new DialogueTopic("gossip", "打听八卦", DialogueGroup.Daily, DialogueTheme.Day);
+        private static readonly DialogueTopic ColdTopic = new DialogueTopic("cold", "冷淡敷衍", DialogueGroup.Daily, DialogueTheme.Day);
+        private static readonly DialogueTopic ContraryTopic = new DialogueTopic("contrary", "唱反调", DialogueGroup.Daily, DialogueTheme.Day);
+        private int _affinityTarget, _affinityGossipRound;
 
         private sealed class DialogueSession
         {
@@ -1324,6 +1341,7 @@ namespace ZhongShengMod
             internal Task<DialogueTurn> Pending;
             internal DialogueTurn Turn;
             internal string Card, FavorLine, Likes, Dislikes, Status, LastPlayerLine, Error;
+            internal string Gossip;
             internal string[] Gifts;
             internal string GiftTitle;
             internal bool HasGifts;
@@ -1444,6 +1462,8 @@ namespace ZhongShengMod
             bool seated = IsSeatedForChat(player);
             if (player == null || !player.isActiveAndEnabled || player.onChat || !IsDialogueTarget(npc, scene) ||
                 npc.getDistance(player) > (seatedTap && seated ? SeatedTalkRange : StandingTalkRange)) return false;
+            try { AffinityGraph.Meet(player, npc); }
+            catch (Exception e) { Debug.LogWarning("[ZSM] [涌现社交] 第一印象 " + e.GetType().Name); }
             bool invitedByNpc = NpcSocial.HasRecentOffer(player, scene, npc);
             string rejectBubble;
             if (!CanStartSocial(npc, out rejectBubble, invitedByNpc))
@@ -1455,9 +1475,12 @@ namespace ZhongShengMod
             }
             if (world.isGamePaused || world.gameAsideCount > 0) return false;
 
-            DialogueContext context = CaptureDialogueContext(player, npc, scene);
+            List<DialogueMemory> history = GetDialogueHistory(player, npc);
+            string gossip = RecentGossip(npc);
+            DialogueContext context = CaptureDialogueContext(player, npc, scene, gossip);
             var session = new DialogueSession(player, npc, manager, scene, world.system, context,
-                _topicProvider.GetTopics(context), GetDialogueHistory(player, npc));
+                _topicProvider.GetTopics(context), history);
+            session.Gossip = gossip;
             if (!_companions.IsFollowingPlayer(npc))
             {
                 session.Lease = SocialOccupancy.Acquire(npc, SocialPriority.Dialogue);
@@ -1478,6 +1501,7 @@ namespace ZhongShengMod
             _dragAttribute = null;
             _tapValid = false;
             _dialogue = session;
+            _affinityTarget = npc.cId;
             session.System.pauseCount++;
             try
             {
@@ -1504,7 +1528,7 @@ namespace ZhongShengMod
         internal bool CanProactivelySpeak(global::Npc npc)
         {
             string ignored;
-            return CanStartSocial(npc, out ignored, invitedByNpc: true);
+            return CanStartSocial(npc, out ignored, invitedByNpc: true) && AffinityGraph.CanApproach(npc);
         }
 
         private bool CanStartSocial(global::Npc npc, out string rejectBubble, bool invitedByNpc = false)
@@ -1565,7 +1589,7 @@ namespace ZhongShengMod
             return history;
         }
 
-        private static DialogueContext CaptureDialogueContext(global::Player player, global::Npc npc, global::GameScene scene)
+        private static DialogueContext CaptureDialogueContext(global::Player player, global::Npc npc, global::GameScene scene, string gossip = "")
         {
             global::CharacterInfo info = npc.Info;
             global::InteractiveInfo preferences = info.InteractiveInfo;
@@ -1600,7 +1624,7 @@ namespace ZhongShengMod
             return new DialogueContext(scene.sceneID, SceneName(scene), time.hour, time.season,
                 new DialogueActor(player), new DialogueActor(npc), player.Info.Interpersonal.getFavorValue(npc),
                 skills.AsReadOnly(), social, persona, PersonaStore.Load(global::MainGame.instance.gameDataID, npc.cId),
-                PlayerPerceptionAnalyzer.Analyze(player.Info, info, social), time.minute);
+                PlayerPerceptionAnalyzer.Analyze(player.Info, info, social), time.minute, AffinityGraph.View(player, npc, gossip));
         }
 
         private void CloseDialogue()
@@ -1623,6 +1647,7 @@ namespace ZhongShengMod
         void OnDisable()
         {
             CloseDialogue();
+            SocialSidecar.TryFlush();
             _companions.Reset();
             NpcSocial.Reset();
             SocialOccupancy.Reset();
@@ -1652,8 +1677,11 @@ namespace ZhongShengMod
             {
                 CloseDialogue();
                 ClosePhone();
+                SocialSidecar.TryFlush();
             }
         }
+
+        void OnApplicationQuit() { SocialSidecar.TryFlush(); }
 
         private void ValidateDialogue()
         {
@@ -1694,6 +1722,14 @@ namespace ZhongShengMod
                 if (turn == null || string.IsNullOrEmpty(turn.Line) ||
                     (session.Page == DialoguePage.Reply && (turn.Replies == null || turn.Replies.Length != 3)))
                     throw new InvalidOperationException("回复不完整");
+                bool playerPortrait = AffinityGraph.StorePortrait(session.Player, turn.PlayerPortrait);
+                bool npcPortrait = AffinityGraph.StorePortrait(session.Npc, turn.NpcPortrait);
+                if (playerPortrait || npcPortrait)
+                {
+                    session.Context = session.Context.WithFavor(session.Context.Favor,
+                        AffinityGraph.View(session.Player, session.Npc, session.Gossip));
+                    SocialSidecar.TryFlush();
+                }
                 session.Turn = turn;
                 if (session.Page == DialoguePage.Result) ApplyDialogueResult(session, turn);
                 RefreshSocialLayout();
@@ -1922,7 +1958,7 @@ namespace ZhongShengMod
         private void EditPersona(DialogueSession session)
         {
             const string marker = "\n\n【自定义补充】\n";
-            string heading = session.Context.Persona + marker;
+            string heading = session.Context.Persona + session.Context.Affinity.KnownPersona + marker;
             EditText("人设卡 · " + session.Context.Npc.Name, heading + session.Context.PersonaSupplement, NativeEditDialog.Multiline, value =>
             {
                 if (_dialogue != session) return;
@@ -1995,11 +2031,18 @@ namespace ZhongShengMod
                 if (session.History.Count == 4) session.History.RemoveAt(0);
                 session.History.Add(new DialogueMemory(session.LastPlayerLine, turn.Line));
                 if (session.Topic != null) preferenceUnlocked = RevealTopicPreference(npc.InteractiveInfo, session.Topic);
+                DialogueTopic topic = session.Free ? null : session.Topic;
+                try
+                {
+                    AffinityGraph.Conversation(session.Player, session.Npc, turn.Favor, topic == null ? 0 : topic.Attitude,
+                        topic == null ? null : topic.Title, topic == ColdTopic || topic == ContraryTopic);
+                }
+                catch (Exception e) { Debug.LogWarning("[ZSM] [涌现社交] 对话结算 " + e.GetType().Name); }
             }
 
             float favor = player.Interpersonal.getFavorValue(session.Npc);
-            session.Context = preferenceUnlocked ? CaptureDialogueContext(session.Player, session.Npc, session.Scene)
-                : session.Context.WithFavor(favor);
+            session.Context = preferenceUnlocked ? CaptureDialogueContext(session.Player, session.Npc, session.Scene, session.Gossip)
+                : session.Context.WithFavor(favor, AffinityGraph.View(session.Player, session.Npc, session.Gossip));
             if (preferenceUnlocked) session.Topics = _topicProvider.GetTopics(session.Context);
             session.RefreshCard();
             session.Error = turn.Error;
@@ -2068,7 +2111,7 @@ namespace ZhongShengMod
         private enum CloudAction
         {
             Greet, Casual, Deep, Reroll, Free, Topic, Reply, Continue, Error, Draft, Send, Cancel, End,
-            Follow, Invite, Destination, Speech, Status, EndVisit, Back
+            Follow, Invite, Destination, Speech, Status, EndVisit, Back, More, Gossip, Cold, Contrary
         }
 
         private struct CloudControl
@@ -2153,15 +2196,14 @@ namespace ZhongShengMod
                     AddCloud(CloudAction.Casual, "日常闲聊");
                     if (session.Context.Favor >= 2f) AddCloud(CloudAction.Deep, "深入交流");
                     if (_dialogueAI.IsOnline) AddCloud(CloudAction.Free, "自由聊天", highlight: true);
-                    if (_companions.HasGuestVisit(session.Npc)) AddCloud(CloudAction.EndVisit, "结束做客");
-                    else
-                    {
-                        AddCloud(CloudAction.Invite, "邀约");
-                        string follow = _companions.IsFollowingPlayer(session.Npc) ? "结束同行" :
-                            SocialCompanionManager.FollowLabel(SocialCompanionManager.ResolveFollowPolicy(session.Context));
-                        if (follow != null) AddCloud(CloudAction.Follow, follow);
-                    }
-                    AddCloud(CloudAction.Reroll, "换一批");
+                    if (session.Context.Affinity.CanGossip) AddCloud(CloudAction.Gossip, "打听八卦");
+                    if (session.Context.Affinity.Hostile) AddCloud(CloudAction.Cold, "冷淡敷衍");
+                    if (session.Context.Affinity.CanGossip || session.Context.Affinity.Hostile) AddCloud(CloudAction.More, "更多");
+                    else AddOtherSocialActions(session);
+                    break;
+                case DialoguePage.More:
+                    if (session.Context.Affinity.Hostile) AddCloud(CloudAction.Contrary, "唱反调");
+                    AddOtherSocialActions(session);
                     break;
                 case DialoguePage.Topics:
                     for (int i = 0; i < session.Visible.Count; i++) AddCloud(CloudAction.Topic, session.Visible[i].CloudLabel, i);
@@ -2177,7 +2219,8 @@ namespace ZhongShengMod
                         AddCloud(CloudAction.Free, "继续聊", highlight: true);
                         AddCloud(CloudAction.End, "结束聊天");
                     }
-                    else AddCloud(CloudAction.Continue, session.Topic == GreetingTopic ? "日常闲聊" : "继续聊");
+                    else if (session.Topic != GossipTopic && session.Topic != ColdTopic && session.Topic != ContraryTopic)
+                        AddCloud(CloudAction.Continue, session.Topic == GreetingTopic ? "日常闲聊" : "继续聊");
                     if (!string.IsNullOrEmpty(session.Error)) AddCloud(CloudAction.Error, "错误详情");
                     break;
                 case DialoguePage.Compose:
@@ -2192,6 +2235,19 @@ namespace ZhongShengMod
             }
             if (session.Page != DialoguePage.Menu && session.Page != DialoguePage.Compose)
                 AddCloud(CloudAction.Back, "返回");
+        }
+
+        private void AddOtherSocialActions(DialogueSession session)
+        {
+            if (_companions.HasGuestVisit(session.Npc)) AddCloud(CloudAction.EndVisit, "结束做客");
+            else
+            {
+                AddCloud(CloudAction.Invite, "邀约");
+                string follow = _companions.IsFollowingPlayer(session.Npc) ? "结束同行" :
+                    SocialCompanionManager.FollowLabel(SocialCompanionManager.ResolveFollowPolicy(session.Context));
+                if (follow != null) AddCloud(CloudAction.Follow, follow);
+            }
+            AddCloud(CloudAction.Reroll, "换一批");
         }
 
         private void AddDestinationCloud(DialogueSession session, SocialDestination destination, string label)
@@ -2275,8 +2331,9 @@ namespace ZhongShengMod
             float unit = SocialUnit;
             Rect screen = Screen.safeArea;
             Rect viewport = Rect.MinMaxRect(screen.xMin, Screen.height - screen.yMax, screen.xMax, Screen.height - screen.yMin);
+            float radar = session.Context.Affinity == AffinityView.Empty ? 0 : 38f + 50f * session.Context.Affinity.CardLines.Length;
             _profileCard = new Rect(viewport.xMin + 14f * unit, Mathf.Max(viewport.yMin + 12f, Screen.height * .181f),
-                Mathf.Min(302f * unit, viewport.width * .26f), (session.HasGifts ? 465f : 371f) * unit);
+                Mathf.Min(302f * unit, viewport.width * .26f), ((session.HasGifts ? 465f : 371f) + radar) * unit);
             float left = Mathf.Max(WithShadow(_profileCard).xMax + 8f * unit, GmButtonRect().xMax) + 4f;
             Rect safe = Rect.MinMaxRect(left, Mathf.Max(viewport.yMin + 5f, Screen.height * .18f),
                 viewport.xMax - 6f, Mathf.Min(viewport.yMax - 5f, Screen.height * .78f));
@@ -3021,6 +3078,19 @@ namespace ZhongShengMod
                 DrawProfilePreference(new Rect(x, gifts + 34f * unit, width, 34f * unit), "一般", session.Gifts[1], unit);
                 DrawProfilePreference(new Rect(x, gifts + 68f * unit, width, 34f * unit), "厌恶", session.Gifts[2], unit);
             }
+            AffinityView affinity = session.Context.Affinity;
+            if (affinity != AffinityView.Empty)
+            {
+                float top = giftTitle.yMax + (session.HasGifts ? 103f : 3f) * unit;
+                Rect radar = new Rect(x, top, width, 32f * unit);
+                ComicCard(radar, PaperLight);
+                GUI.Label(radar, RadarLabels[affinity.Stage], _comicCentered);
+                foreach (string line in affinity.CardLines)
+                {
+                    top += 50f * unit;
+                    GUI.Label(new Rect(x + 4f * unit, top, width - 8f * unit, 48f * unit), line, _profilePreference);
+                }
+            }
             float button = (width - gap) * .5f;
             float y = card.yMax - inset - 49f * unit, height = 49f * unit;
             bool composing = session.Page == DialoguePage.Compose;
@@ -3046,6 +3116,13 @@ namespace ZhongShengMod
                 case CloudAction.Casual: ShowSocialTopics(session, DialogueGroup.Daily, false); break;
                 case CloudAction.Deep: ShowSocialTopics(session, DialogueGroup.Deep, false); break;
                 case CloudAction.Reroll: ShowSocialTopics(session, DialogueGroup.Daily, true); break;
+                case CloudAction.More:
+                    session.Page = DialoguePage.More;
+                    RefreshSocialLayout();
+                    break;
+                case CloudAction.Gossip: AskForGossip(session); break;
+                case CloudAction.Cold: UnfriendlyReply(session, false); break;
+                case CloudAction.Contrary: UnfriendlyReply(session, true); break;
                 case CloudAction.Back: ShowSocialMenu(session); break;
                 case CloudAction.Free:
                 case CloudAction.Draft: OpenFreeDialogue(session); break;
@@ -3090,6 +3167,36 @@ namespace ZhongShengMod
             session.Status = session.Error = null;
             session.Turn = null;
             session.Free = false;
+            RefreshSocialLayout();
+        }
+
+        private static readonly string[] RadarLabels = { "审美雷达 · 初见", "审美雷达 · 认识", "审美雷达 · 朋友", "审美雷达 · 熟知" };
+
+        private void AskForGossip(DialogueSession session)
+        {
+            if (!session.Context.Affinity.CanGossip || session.Pending != null) return;
+            string news = AffinityGraph.AskGossip(session.Player, session.Npc, _affinityGossipRound++);
+            if (news.Length != 0) session.Gossip = news;
+            session.LastPlayerLine = "最近有什么悄悄话？";
+            SetShortSocialTurn(session, GossipTopic,
+                new DialogueTurn(news.Length == 0 ? "最近镇上挺平静的，我也没听见有什么新鲜事。" : news, settled: news.Length != 0));
+        }
+
+        private void UnfriendlyReply(DialogueSession session, bool contrary)
+        {
+            if (!session.Context.Affinity.Hostile || session.Pending != null) return;
+            session.LastPlayerLine = contrary ? "我可不这么觉得。你想得也太简单了吧。" : "哦。说完了吗？";
+            SetShortSocialTurn(session, contrary ? ContraryTopic : ColdTopic,
+                DialogueRules.Unfriendly(session.Context, contrary));
+        }
+
+        private void SetShortSocialTurn(DialogueSession session, DialogueTopic topic, DialogueTurn turn)
+        {
+            session.Topic = topic;
+            session.Page = DialoguePage.Result;
+            session.Free = false;
+            session.Turn = turn;
+            ApplyDialogueResult(session, turn);
             RefreshSocialLayout();
         }
 
@@ -3235,10 +3342,11 @@ namespace ZhongShengMod
             _aiSettingsNotice = null;
         }
 
-        private void ShowAiDiagnostic(string detail)
+        private void ShowAiDiagnostic(string detail, string title = "AI 连接与请求详情")
         {
             if (string.IsNullOrEmpty(detail)) return;
             _aiDiagnostic = new GUIContent(detail);
+            _diagnosticTitle = title;
             _diagnosticScroll = _diagnosticMaxScroll = 0f;
         }
 
@@ -3257,7 +3365,7 @@ namespace ZhongShengMod
             ComicCard(paper, ComicPaper, true);
             Rect heading = new Rect(viewport.x, paper.y + 17f * unit, viewport.width - buttonWidth - 9f * unit, 51f * unit);
             ComicCard(heading, ComicGinger);
-            GUI.Label(heading, "AI 连接与请求详情", _comicTitle);
+            GUI.Label(heading, _diagnosticTitle, _comicTitle);
             if (ComicButton(new Rect(viewport.xMax - buttonWidth, heading.y, buttonWidth, heading.height), "关闭"))
             {
                 _aiDiagnostic = null;
@@ -3412,7 +3520,8 @@ namespace ZhongShengMod
             else if (_tab == 2) TabTime(px, cy, pw, ph);
             else if (_tab == 3) TabEvent(px, cy, pw, ph);
             else if (_tab == 4) TabSave(px, cy, pw, ph);
-            else TabTeleport(px, cy, pw, ph);
+            else if (_tab == 5) TabTeleport(px, cy, pw, ph);
+            else TabAffinity(px, cy, pw);
 
             if (_msgT > 0f)
             {
@@ -3420,6 +3529,97 @@ namespace ZhongShengMod
                 GUI.Label(new Rect(px + 24f, py + ph - 44f, pw - 48f, 38f), _msg, _lbs);
                 GUI.color = Color.white;
             }
+        }
+
+        private readonly List<global::Npc> _affinityRoster = new List<global::Npc>();
+        private global::GameScene _affinityRosterScene;
+        private float _affinityRefreshAt;
+        private int _affinityRosterIndex;
+        private string _affinityName;
+        private bool _affinityHint;
+
+        private void RefreshAffinityRoster(global::GameScene scene)
+        {
+            _affinityRosterScene = scene;
+            _affinityRefreshAt = Time.unscaledTime + 1.5f;
+            _affinityRoster.Clear();
+            if (scene == null) return;
+            foreach (global::Npc npc in scene.currentNpcSet)
+                if (npc != null && npc.isActiveAndEnabled) _affinityRoster.Add(npc);
+            _affinityRoster.Sort((a, b) => a.cId.CompareTo(b.cId));
+            _affinityRosterIndex = Math.Max(0, _affinityRoster.FindIndex(npc => npc.cId == _affinityTarget));
+            SelectAffinityTarget(0);
+            _affinityHint = AffinityGraph.ShowHidden();
+        }
+
+        private void SelectAffinityTarget(int step)
+        {
+            int count = _affinityRoster.Count;
+            if (count == 0) { _affinityName = "当前场景没有 NPC"; return; }
+            _affinityRosterIndex = (_affinityRosterIndex + step + count) % count;
+            global::Npc npc = _affinityRoster[_affinityRosterIndex];
+            _affinityTarget = npc.cId;
+            _affinityName = npc.uName.str + "　" + (_affinityRosterIndex + 1) + " / " + count;
+        }
+
+        private static Rect AffinityCell(float x, float y, float width, int column, int row)
+        {
+            float cell = (width - 20f) / 3f;
+            return new Rect(x + column * (cell + 10f), y + row * 82f, cell, 69f);
+        }
+
+        private void TabAffinity(float px, float y, float pw)
+        {
+            global::GameWorldManager world = global::GameWorldManager.instance;
+            global::Player player = world == null ? null : global::GameWorld.Player;
+            if (player == null)
+            {
+                GUI.Label(new Rect(px + 24f, y, pw - 48f, 64f), "载入人生后可检查涌现社交。", _lb);
+                return;
+            }
+            global::GameScene scene = player.locatedScene;
+            if (_affinityRosterScene != scene || _affinityName == null || Time.unscaledTime >= _affinityRefreshAt)
+                RefreshAffinityRoster(scene);
+            float x = px + 24f, width = pw - 48f;
+            if (BtnS(AffinityCell(x, y, width, 0, 0), "上一位 NPC", _affinityRoster.Count > 1)) SelectAffinityTarget(-1);
+            if (BtnS(AffinityCell(x, y, width, 2, 0), "下一位 NPC", _affinityRoster.Count > 1)) SelectAffinityTarget(1);
+            GUI.Label(AffinityCell(x, y, width, 1, 0), _affinityName, _bt);
+            global::Npc npc = _affinityRoster.Count == 0 ? null : _affinityRoster[_affinityRosterIndex];
+            bool hasTarget = npc != null && npc.locatedScene == scene;
+            if (BtnS(AffinityCell(x, y, width, 0, 1), "X-Ray 当前对象", hasTarget))
+                ShowAiDiagnostic(AffinityGraph.InspectScene(player, new[] { npc }), "隐秘图谱 · 当前对象");
+            if (BtnS(AffinityCell(x, y, width, 1, 1), "X-Ray 同场景 NPC", hasTarget))
+                ShowAiDiagnostic(AffinityGraph.InspectScene(player, _affinityRoster), "隐秘图谱 · 同场景");
+            if (BtnS(AffinityCell(x, y, width, 2, 1), _affinityHint ? "初见直觉 · 显示" : "初见直觉 · 隐藏"))
+                _affinityHint = AffinityGraph.ShowHidden(true);
+            if (BtnS(AffinityCell(x, y, width, 0, 2), "雷达阶数 0→1→2→3", hasTarget))
+                Say(AffinityGraph.DebugChange(player, npc, 0));
+            if (BtnS(AffinityCell(x, y, width, 1, 2), "重置并重算第一印象", hasTarget))
+                Say(AffinityGraph.DebugChange(player, npc, 1));
+            if (BtnS(AffinityCell(x, y, width, 2, 2), "一键设为敌对/厌恶", hasTarget))
+                Say(AffinityGraph.DebugChange(player, npc, 2));
+            if (BtnS(AffinityCell(x, y, width, 0, 3), "一键拉满心动值", hasTarget))
+                Say(AffinityGraph.DebugChange(player, npc, 3));
+            if (BtnS(AffinityCell(x, y, width, 1, 3), "立即生成本场景暗流", _affinityRoster.Count > 1))
+                Say("本场景新增 " + AffinityGraph.GenerateScene(_affinityRoster) + " 对可打听的秘密关系。");
+            if (BtnS(AffinityCell(x, y, width, 2, 3), "查看全镇秘密八卦"))
+                ShowAiDiagnostic(AffinityGraph.TownGossip(), "全镇秘密八卦");
+            if (BtnS(AffinityCell(x, y, width, 0, 4), "AI 动态内心画像预览", hasTarget))
+            {
+                DialogueContext context = CaptureDialogueContext(player, npc, scene, RecentGossip(npc));
+                string preview = HttpLlmDialogueProvider.AffinityPrompt(context);
+                Debug.Log("[ZSM] [涌现社交] AI 画像预览 NPC " + npc.cId + "\n" + preview);
+                ShowAiDiagnostic(preview.Length != 0 ? preview : "当前没有可发送的画像。", "AI 动态内心画像");
+            }
+        }
+
+        private string RecentGossip(global::Npc npc)
+        {
+            List<DialogueMemory> turns;
+            if (!_dialogueMemory.TryGetValue(npc.cId, out turns)) return "";
+            for (int i = turns.Count - 1; i >= 0; i--)
+                if (turns[i].Player == "最近有什么悄悄话？") return turns[i].Npc ?? "";
+            return "";
         }
 
         private struct AttributeLayout
@@ -4248,7 +4448,7 @@ namespace ZhongShengMod
 
     internal enum DialogueGroup { Daily, Interests, Study, Deep }
     internal enum DialogueReply { Encourage, Ask, Deflect }
-    internal enum DialoguePage { Menu, Topics, Reply, Result, Compose, Invite }
+    internal enum DialoguePage { Menu, Topics, Reply, Result, Compose, Invite, More }
 
     internal struct DialogueActor
     {
@@ -4309,11 +4509,12 @@ namespace ZhongShengMod
         internal readonly SocialIdentity Social;
         internal readonly string Persona;
         internal readonly PlayerPerception Perception;
+        internal readonly AffinityView Affinity;
         internal string PersonaSupplement;
 
         internal DialogueContext(int sceneId, string locatedScene, int hour, int season, DialogueActor player,
             DialogueActor npc, float favor, IList<DialogueSkill> skills, SocialIdentity social, string persona, string supplement,
-            PlayerPerception perception = null, int minute = 0)
+            PlayerPerception perception = null, int minute = 0, AffinityView affinity = null)
         {
             SceneId = sceneId;
             LocatedScene = locatedScene;
@@ -4330,12 +4531,13 @@ namespace ZhongShengMod
             Persona = persona;
             PersonaSupplement = supplement;
             Perception = perception ?? PlayerPerception.Empty;
+            Affinity = affinity ?? AffinityView.Empty;
         }
 
-        internal DialogueContext WithFavor(float favor)
+        internal DialogueContext WithFavor(float favor, AffinityView affinity = null)
         {
             return new DialogueContext(SceneId, LocatedScene, Hour, Season, Player, Npc, favor, Skills, Social, Persona,
-                PersonaSupplement, Perception, Minute);
+                PersonaSupplement, Perception, Minute, affinity ?? Affinity);
         }
 
         internal static string FormatGameClock(int hour, int minute)
@@ -4540,11 +4742,32 @@ namespace ZhongShengMod
             return null;
         }
 
-        private static bool HasTeachingDuty(global::Npc npc, int school)
+        internal static bool AreTeacherAndStudent(global::Character left, global::Character right)
+        {
+            int a = left.Info.SchoolID, b = right.Info.SchoolID;
+            if (a > 0 && HasTeachingDuty(right, a) || b > 0 && HasTeachingDuty(left, b)) return true;
+            if (a <= 0 && b <= 0) return false;
+            foreach (global::DutyData first in left.dutyList)
+            {
+                if (first == null) continue;
+                foreach (global::DutyData second in right.dutyList)
+                {
+                    if (second == null) continue;
+                    string role = global::DutyManager.getDutyCallName(first, second);
+                    if (Matches(role, "老师", "教师", "教员", "学生")) return true;
+                }
+            }
+            return false;
+        }
+
+        private static bool HasTeachingDuty(global::Character npc, int school)
         {
             foreach (global::DutyData duty in npc.dutyList)
+            {
+                if (duty == null) continue;
                 foreach (global::DutyData.TaskData task in duty.taskDataList)
                     if (task.sceneID == school && task.actionData is global::DutyData.TaskData.ActionData_Teach) return true;
+            }
             return false;
         }
 
@@ -4639,37 +4862,1022 @@ namespace ZhongShengMod
         }
     }
 
-    internal static class GiftMemory
+    internal static class SocialSidecar
     {
-        internal const string FileName = "mod_social.json";
-        private const int MaxBytes = 4 * 1024 * 1024;
-        private const double QuantityTolerance = .0001;
-        internal static string ActivePath { get { return Path.Combine(Path.Combine(ModJsonFiles.Root, "Active"), FileName); } }
+        internal const string Name = "mod_social.json";
+        private const int SchemaVersion = 2;
+        private static string _life, _failedLife;
+        private static JsonData _root;
+        private static bool _dirty;
+        internal static string PathName { get { return Path.Combine(Path.Combine(ModJsonFiles.Root, "Active"), Name); } }
 
-        private enum Rating { Dislike = -1, Neutral = 0, Like = 1 }
-
-        private static JsonData Open(string path, string life)
+        internal static JsonData Object()
         {
-            JsonData data = ModJsonFiles.Read(path, MaxBytes);
-            if (data == null) return null;
-            JsonData version = ModJsonFiles.Get(data, "version"), gifts = ModJsonFiles.Get(data, "gifts");
-            if (version == null || !version.IsInt || (int)version != 1 || gifts == null || !gifts.IsObject)
-                throw new FormatException("社交记录格式异常");
-            return ModJsonFiles.String(data, "lifeId") == life ? data : null;
+            var data = new JsonData();
+            data.SetJsonType(JsonType.Object);
+            return data;
         }
 
-        private static JsonData Object()
+        internal static int Int(JsonData data, string name, int fallback = 0)
         {
-            var value = new JsonData();
-            value.SetJsonType(JsonType.Object);
-            return value;
-        }
-
-        private static int ReadInt(JsonData data, string key, int fallback)
-        {
-            JsonData value = ModJsonFiles.Get(data, key);
+            JsonData value = ModJsonFiles.Get(data, name);
             return value != null && value.IsInt ? (int)value : fallback;
         }
+
+        internal static JsonData Open(string life)
+        {
+            if (string.IsNullOrEmpty(life)) throw new InvalidOperationException("当前人生尚未载入");
+            if (_root != null && _life == life) return _root;
+            JsonData root = ModJsonFiles.Read(PathName, 4 * 1024 * 1024);
+            if (_dirty && root != null && ModJsonFiles.String(root, "lifeId") == _life)
+            {
+                Flush();
+                root = _root;
+            }
+            if (root != null && ModJsonFiles.String(root, "lifeId") != life) root = null;
+            if (root != null)
+            {
+                int schema = Int(root, "schemaVersion", Int(root, "version"));
+                JsonData gifts = ModJsonFiles.Get(root, "gifts");
+                if (schema < 1 || schema > SchemaVersion || gifts == null || !gifts.IsObject)
+                    throw new FormatException("社交记录版本或赠礼字段异常");
+            }
+            else
+            {
+                root = Object();
+                root["lifeId"] = life;
+                root["gifts"] = Object();
+            }
+            _life = life;
+            _root = root;
+            return root;
+        }
+
+        internal static JsonData Current()
+        {
+            global::MainGame game = global::MainGame.instance;
+            if (game == null || !game.onGamePlayStage || string.IsNullOrEmpty(game.gameDataID) || _failedLife == game.gameDataID)
+                return null;
+            try { return Open(game.gameDataID); }
+            catch (Exception e)
+            {
+                _failedLife = game.gameDataID;
+                Debug.LogWarning("[ZSM] [涌现社交] 读档失败 " + e.GetType().Name + " · " + e.Message);
+                return null;
+            }
+        }
+
+        internal static JsonData Section(JsonData root, string name)
+        {
+            JsonData section = ModJsonFiles.Get(root, name);
+            if (section != null && section.IsObject) return section;
+            section = Object();
+            root[name] = section;
+            return section;
+        }
+
+        internal static void Changed() { _dirty = true; }
+
+        internal static void Flush()
+        {
+            if (!_dirty || _root == null) return;
+            _root["version"] = 1; // Retain the gift data format used by the previous release.
+            _root["schemaVersion"] = SchemaVersion;
+            ModJsonFiles.Write(PathName, _root);
+            _dirty = false;
+        }
+
+        internal static void TryFlush()
+        {
+            try { Flush(); }
+            catch (Exception e) { Debug.LogWarning("[ZSM] [涌现社交] 写档失败 " + e.GetType().Name + " · " + e.Message); }
+        }
+
+        internal static void Reset()
+        {
+            _root = null;
+            _life = _failedLife = null;
+            _dirty = false;
+        }
+    }
+
+    internal enum AffinityOrientation { Opposite, Same, Both }
+
+    [Flags]
+    internal enum AffinityAversion { None = 0, Mess = 1, Violence = 2, Control = 4, StatusGap = 8 }
+
+    internal sealed class AffinityPreference
+    {
+        internal AffinityOrientation Orientation;
+        internal AffinityAversion Aversions;
+        internal int[] Weights;
+        internal float[] Personality;
+        internal float Look, Energy, Talent, Clean;
+        internal int Wealth, Stars;
+        internal string Skill, Traits, Portrait, Generated;
+        internal bool NativeTraits, Aggressive, Controlling;
+        internal float RefreshAt;
+    }
+
+    internal static class AffinityPreferenceBuilder
+    {
+        internal static readonly string[] Dimensions = { "颜值气质", "体魄活力", "智识才艺", "现实阶层", "性格同频" };
+        internal static readonly string[] Ideals = { "气质自然、看着顺眼", "有活力，能一起动起来", "有拿手的本事，聊得来", "生活习惯和来路相近", "说话做事一个节奏" };
+
+        internal static AffinityOrientation OrientationFor(int id)
+        {
+            uint value = unchecked((uint)id), group = value / 100;
+            // One stable member of each complete 100-ID block, even after a cold load.
+            if (value % 100 != Hash(group ^ 0x63948C3Du) % 100) return AffinityOrientation.Opposite;
+            return (Hash(value ^ 0x890F133Bu) & 1) == 0 ? AffinityOrientation.Same : AffinityOrientation.Both;
+        }
+
+        internal static uint Hash(uint value)
+        {
+            unchecked
+            {
+                value ^= value >> 16;
+                value *= 0x7FEB352Du;
+                value ^= value >> 15;
+                value *= 0x846CA68Bu;
+                return value ^ (value >> 16);
+            }
+        }
+
+        internal static AffinityPreference Build(global::Character actor, string generated)
+        {
+            global::CharacterInfo info = actor.Info;
+            var result = new AffinityPreference
+            {
+                Orientation = OrientationFor(actor.cId), Generated = generated, RefreshAt = Time.unscaledTime + 12f,
+                Personality = new[] { (float)info.MBTI_IE.value, (float)info.MBTI_SN.value, (float)info.MBTI_FT.value, (float)info.MBTI_PJ.value },
+                Look = Mean(Talent(info, "容貌"), Talent(info, "气质")),
+                Energy = Mean(Talent(info, "力量"), Talent(info, "耐力")),
+                Wealth = info.Family == null ? 0 : info.Family.wealthLv,
+                Clean = info.CleanValue.max > 0 ? Mathf.Clamp01((float)(info.CleanValue.value / info.CleanValue.max)) : .5f
+            };
+            int highest = 0;
+            result.Skill = "";
+            foreach (global::Skill skill in info.skillDict.Values)
+            {
+                if (skill == null || skill.level < highest || skill.level == 0) continue;
+                string name = skill.skillName.text;
+                if (skill.level == highest && string.CompareOrdinal(name, result.Skill) >= 0) continue;
+                highest = skill.level;
+                result.Skill = name;
+            }
+            int rankProgress = 0;
+            global::Func.getEduRankAndLevel(highest, ref result.Stars, ref rankProgress);
+            result.Talent = Mathf.Clamp01(Mathf.Max(highest / 100f, Mean(Talent(info, "逻辑"), Talent(info, "想象"))));
+
+            var traits = new HashSet<string>(StringComparer.Ordinal);
+            foreach (global::Feature trait in actor.features)
+            {
+                if (trait == null || trait.isNull) continue;
+                string name = trait.name.text;
+                if (!string.IsNullOrEmpty(name)) traits.Add(name);
+            }
+            result.NativeTraits = traits.Count != 0;
+            float[] personality = result.Personality;
+            string[] inferred =
+            {
+                personality[0] > 10 ? "爱凑热闹" : "慢热",
+                personality[1] > 10 ? "看重想法" : "看重实在",
+                personality[2] > 10 ? "爱讲道理" : "在意感受",
+                personality[3] > 10 ? "习惯先定计划" : "喜欢随性"
+            };
+            string[] generatedParts = (generated ?? "").Split(new[] { '|' }, 2);
+            result.Traits = result.NativeTraits ? string.Join("、", traits.OrderBy(name => name, StringComparer.Ordinal).ToArray()) :
+                generatedParts.Length == 2 ? generatedParts[0] : string.Join("、", inferred);
+            result.Portrait = !result.NativeTraits && generatedParts.Length == 2 ? generatedParts[1] :
+                (personality[0] > 10 ? "熟悉以后爱主动找人聊，" : "熟悉以后才慢慢打开话匣子，") +
+                (personality[3] > 10 ? "更安心于有约定的相处。" : "喜欢留点余地。");
+
+            bool arts = Has(result.Traits, "文艺", "想象", "艺术");
+            bool status = Has(result.Traits, "势利", "攀比", "看重门第");
+            bool tidy = Has(result.Traits, "洁癖", "爱整洁", "讲卫生");
+            result.Aggressive = Has(result.Traits, "好斗", "易怒", "暴力");
+            result.Controlling = Has(result.Traits, "控制欲强", "控制欲");
+            if (tidy || personality[3] > 42) result.Aversions |= AffinityAversion.Mess;
+            if (!result.Aggressive && (personality[2] < 18 || Talent(info, "共情") > .55f)) result.Aversions |= AffinityAversion.Violence;
+            if (personality[3] < -18) result.Aversions |= AffinityAversion.Control;
+            if (status) result.Aversions |= AffinityAversion.StatusGap;
+
+            uint seed = Hash(unchecked((uint)actor.cId) ^ 0x78236B1Du);
+            var weights = new[] {
+                15f + result.Look * 9f, 11f + result.Energy * 14f,
+                13f + result.Stars * 2.8f + (arts ? 14f : 0f) + personality[1] / 22f,
+                7f + Mathf.Max(0, result.Wealth) * 1.3f + (status ? 25f : 0f) - personality[1] / 20f,
+                16f + (100 - Mathf.Abs(personality[0])) / 12f + (result.Controlling ? 8f : 0f)
+            };
+            float sum = 0f;
+            for (int i = 0; i < weights.Length; i++)
+            {
+                weights[i] = Mathf.Max(6f, weights[i] + (int)((seed >> (i * 5)) & 15) * .77f);
+                sum += weights[i];
+            }
+            result.Weights = new int[weights.Length];
+            int allocated = 0;
+            for (int i = 0; i < weights.Length; i++)
+            {
+                result.Weights[i] = Mathf.RoundToInt(100f * weights[i] / sum);
+                allocated += result.Weights[i];
+            }
+            result.Weights[4] += 100 - allocated;
+            return result;
+        }
+
+        private static bool Has(string value, params string[] words) { return SocialIdentity.Matches(value, words); }
+
+        private static float Talent(global::CharacterInfo info, string name)
+        {
+            global::AttributeMeanLevel attribute = info.Attribute(name);
+            return attribute == null ? .5f : Mathf.Clamp01(attribute.level / 100f);
+        }
+
+        private static float Mean(float left, float right) { return (left + right) * .5f; }
+
+        internal static int Dominant(AffinityPreference preference)
+        {
+            int best = 0;
+            for (int i = 1; i < preference.Weights.Length; i++)
+                if (preference.Weights[i] > preference.Weights[best]) best = i;
+            return best;
+        }
+
+        internal static string Aversions(AffinityAversion values)
+        {
+            var text = new List<string>(4);
+            if ((values & AffinityAversion.Mess) != 0) text.Add("不爱邋遢");
+            if ((values & AffinityAversion.Violence) != 0) text.Add("反感暴力");
+            if ((values & AffinityAversion.Control) != 0) text.Add("不爱被管");
+            if ((values & AffinityAversion.StatusGap) != 0) text.Add("介意家境落差");
+            return text.Count == 0 ? "先相处再判断" : string.Join("、", text.ToArray());
+        }
+    }
+
+    internal sealed class AffinityView
+    {
+        internal static readonly AffinityView Empty = new AffinityView();
+        internal int Stage, NpcWarmth;
+        internal bool Hostile, CanGossip, WantsPlayerPortrait, WantsNpcPortrait;
+        internal string[] CardLines = new string[0];
+        internal string KnownPersona = "", Prompt = "", PlayerPanel = "", NpcPanel = "";
+    }
+
+    internal static class AffinityGraph
+    {
+        private const int AmbientPeers = 6, HeartNotice = 24, EnmityNotice = -35;
+        private static readonly Dictionary<int, AffinityPreference> Profiles = new Dictionary<int, AffinityPreference>();
+        private static readonly Dictionary<int, List<global::Npc>> Schools = new Dictionary<int, List<global::Npc>>();
+        private static readonly List<global::Npc> Local = new List<global::Npc>();
+        private static JsonData _root;
+        private static float _nextTick, _nextRoster, _nextFlush, _actionStarted;
+        private static int _sample;
+        private static global::Role.Action.IAction _observedAction;
+        private static bool _reportedAction;
+
+        private static JsonData Root()
+        {
+            JsonData root = SocialSidecar.Current();
+            if (!ReferenceEquals(root, _root))
+            {
+                _root = root;
+                Profiles.Clear();
+                Schools.Clear();
+                Local.Clear();
+                _observedAction = null;
+                _nextRoster = 0;
+                _sample = 0;
+            }
+            return root;
+        }
+
+        private static string Key(int id) { return id.ToString(CultureInfo.InvariantCulture); }
+        private static string Name(global::Character actor) { return actor.uName.str; }
+        private static int Value(JsonData edge, string field) { return SocialSidecar.Int(edge, field); }
+
+        private static AffinityPreference Preference(JsonData root, global::Character actor)
+        {
+            AffinityPreference preference;
+            if (Profiles.TryGetValue(actor.cId, out preference) && Time.unscaledTime < preference.RefreshAt) return preference;
+            JsonData profiles = SocialSidecar.Section(root, "profiles");
+            string key = Key(actor.cId);
+            JsonData profile = ModJsonFiles.Get(profiles, key);
+            if (profile == null || !profile.IsObject) profile = SocialSidecar.Object();
+            preference = AffinityPreferenceBuilder.Build(actor, ModJsonFiles.String(profile, "inferred"));
+            Profiles[actor.cId] = preference;
+            string weights = string.Join(",", Array.ConvertAll(preference.Weights, n => n.ToString(CultureInfo.InvariantCulture)));
+            if (weights != ModJsonFiles.String(profile, "weights") || preference.Traits != ModJsonFiles.String(profile, "traits") ||
+                preference.Portrait != ModJsonFiles.String(profile, "portrait") || preference.Stars != Value(profile, "stars") ||
+                preference.Skill != ModJsonFiles.String(profile, "skill") || (int)preference.Aversions != Value(profile, "aversions") ||
+                SocialSidecar.Int(profile, "orientation", -1) != (int)preference.Orientation)
+            {
+                profile["orientation"] = (int)preference.Orientation;
+                profile["weights"] = weights;
+                profile["aversions"] = (int)preference.Aversions;
+                profile["traits"] = preference.Traits;
+                profile["portrait"] = preference.Portrait;
+                profile["skill"] = preference.Skill;
+                profile["stars"] = preference.Stars;
+                profiles[key] = profile;
+                SocialSidecar.Changed();
+            }
+            return preference;
+        }
+
+        private static JsonData Outgoing(JsonData root, int id, bool create)
+        {
+            JsonData edges = create ? SocialSidecar.Section(root, "edges") : ModJsonFiles.Get(root, "edges");
+            return create ? SocialSidecar.Section(edges, Key(id)) : ModJsonFiles.Get(edges, Key(id));
+        }
+
+        private static JsonData ReadEdge(JsonData root, global::Character from, global::Character to)
+        {
+            return ModJsonFiles.Get(Outgoing(root, from.cId, false), Key(to.cId));
+        }
+
+        private static bool ValidPair(global::Character from, global::Character to)
+        {
+            return from != null && to != null && from.cId != to.cId && from.cId > 0 && to.cId > 0 &&
+                from.Info != null && to.Info != null;
+        }
+
+        private static int Score(float value) { return Mathf.RoundToInt(Mathf.Clamp(value, -1f, 1f) * 100); }
+
+        private struct Impression
+        {
+            internal int Look, Clean, Status, Similarity, First, Match;
+            internal AffinityAversion Conflict;
+        }
+
+        private static Impression Inspect(AffinityPreference reader, AffinityPreference target)
+        {
+            float difference = 0;
+            for (int i = 0; i < 4; i++) difference += Mathf.Abs(reader.Personality[i] - target.Personality[i]);
+            float similarity = Mathf.Clamp01(1f - difference / 800f);
+            float status = reader.Wealth == 0 || target.Wealth == 0 ? .5f :
+                Mathf.Clamp01(1f - Mathf.Abs(reader.Wealth - target.Wealth) / 7f);
+            AffinityAversion conflict = AffinityAversion.None;
+            float penalty = 0;
+            if ((reader.Aversions & AffinityAversion.Mess) != 0 && target.Clean < .34f)
+            { conflict |= AffinityAversion.Mess; penalty += .24f; }
+            if ((reader.Aversions & AffinityAversion.Violence) != 0 && target.Aggressive)
+            { conflict |= AffinityAversion.Violence; penalty += .35f; }
+            if ((reader.Aversions & AffinityAversion.Control) != 0 && target.Controlling)
+            { conflict |= AffinityAversion.Control; penalty += .31f; }
+            if ((reader.Aversions & AffinityAversion.StatusGap) != 0 && status < .5f)
+            { conflict |= AffinityAversion.StatusGap; penalty += .24f; }
+
+            int[] weights = reader.Weights;
+            float surface = (target.Look - .47f) * .62f + (target.Clean - .55f) * .36f +
+                (status - .63f) * .33f + (similarity - .70f) * .7f;
+            float compatibility = ((target.Look - .44f) * weights[0] + (target.Energy - .42f) * weights[1] +
+                (target.Talent - .42f) * weights[2] + (status - .58f) * weights[3] +
+                (similarity - .65f) * weights[4]) / 54f;
+            return new Impression
+            {
+                Look = Score(target.Look), Clean = Score(target.Clean), Status = Score(status), Similarity = Score(similarity),
+                First = Score(surface - penalty), Match = Score(compatibility - penalty), Conflict = conflict
+            };
+        }
+
+        private static JsonData StartEdge(JsonData root, global::Character from, global::Character to, Impression impression)
+        {
+            JsonData row = SocialSidecar.Object();
+            CaptureFirst(row, impression);
+            row["warmth"] = Mathf.Clamp((impression.First + impression.Match) / 2, -100, 100);
+            Outgoing(root, from.cId, true)[Key(to.cId)] = row;
+            SocialSidecar.Changed();
+            return row;
+        }
+
+        private static void CaptureFirst(JsonData row, Impression impression)
+        {
+            row["first"] = impression.First;
+            row["look"] = impression.Look;
+            row["clean"] = impression.Clean;
+            row["status"] = impression.Status;
+            row["similarity"] = impression.Similarity;
+            row["conflict"] = (int)impression.Conflict;
+            row["firstAt"] = SocialSchedule.Now;
+        }
+
+        private static JsonData EnsureEdge(JsonData root, global::Character from, global::Character to)
+        {
+            return ReadEdge(root, from, to) ?? StartEdge(root, from, to,
+                Inspect(Preference(root, from), Preference(root, to)));
+        }
+
+        internal static void Meet(global::Character left, global::Character right)
+        {
+            if (!ValidPair(left, right)) return;
+            JsonData root = Root();
+            if (root == null) return;
+            EnsureEdge(root, left, right);
+            EnsureEdge(root, right, left);
+        }
+
+        internal static bool CanApproach(global::Npc npc)
+        {
+            JsonData root = Root();
+            global::Player player = global::GameWorld.Player;
+            return root == null || !ValidPair(npc, player) || Value(ReadEdge(root, npc, player), "warmth") > EnmityNotice;
+        }
+
+        private static void Parents(global::Character actor, HashSet<int> lineage, int depth)
+        {
+            if (actor == null || actor.Info == null || !lineage.Add(actor.cId) || depth == 0) return;
+            var info = actor.Info.Interpersonal;
+            if (info != null)
+            {
+                Parents(info.father, lineage, depth - 1);
+                Parents(info.mother, lineage, depth - 1);
+            }
+            var family = actor.Info.Family;
+            if (family != null && family.children.Contains(actor))
+            {
+                Parents(family.father, lineage, depth - 1);
+                Parents(family.mother, lineage, depth - 1);
+                Parents(family.grandfather, lineage, depth - 1);
+                Parents(family.grandmother, lineage, depth - 1);
+            }
+        }
+
+        private static bool Kin(global::Character left, global::Character right)
+        {
+            if (left.Info.Interpersonal.brothers.Contains(right) || right.Info.Interpersonal.brothers.Contains(left) ||
+                left.Info.Interpersonal.children.Contains(right) || right.Info.Interpersonal.children.Contains(left)) return true;
+            var a = new HashSet<int>();
+            var b = new HashSet<int>();
+            Parents(left, a, 3);
+            Parents(right, b, 3);
+            return a.Overlaps(b);
+        }
+
+        private static bool Accepts(AffinityOrientation orientation, bool sameGender)
+        {
+            return orientation == AffinityOrientation.Both || sameGender == (orientation == AffinityOrientation.Same);
+        }
+
+        internal static int RomanceLimit(global::Character from, global::Character to)
+        {
+            if (!ValidPair(from, to)) return 0;
+            int younger = Math.Min(from.Info.Age, to.Info.Age), older = Math.Max(from.Info.Age, to.Info.Age);
+            if (younger < 11 || (younger < 18 && (older >= 18 || older - younger > 2))) return 0;
+            if (!Accepts(AffinityPreferenceBuilder.OrientationFor(from.cId), from.Info.Gender == to.Info.Gender) ||
+                Kin(from, to) || SocialIdentity.AreTeacherAndStudent(from, to)) return 0;
+            return younger < 14 ? 38 : 100;
+        }
+
+        private static int Heart(JsonData edge, global::Character from, global::Character to)
+        {
+            return Mathf.Clamp(Value(edge, "heart"), 0, RomanceLimit(from, to));
+        }
+
+        private static void Warm(JsonData edge, int delta)
+        {
+            edge["warmth"] = Mathf.Clamp(Value(edge, "warmth") + delta, -100, 100);
+        }
+
+        private static int Stage(global::Character player, global::Npc npc, JsonData outgoing, JsonData incoming)
+        {
+            int forced = SocialSidecar.Int(outgoing, "debugStage", -1);
+            if (forced >= 0) return Mathf.Clamp(forced, 0, 3);
+            var own = player.Info.Interpersonal;
+            var other = npc.Info.Interpersonal;
+            float favor = Math.Min(own.getFavorValue(npc), other.getFavorValue(player));
+            int contacts = Math.Min(Value(outgoing, "contacts"), Value(incoming, "contacts"));
+            bool familiar = contacts > 0 || own.getKnownValue(npc) > .02f || other.getKnownValue(player) > .02f;
+            if (own.loverList.Contains(npc) || other.loverList.Contains(player) ||
+                (favor >= 4f && (contacts >= 3 || (own.bestFriendList.Contains(npc) && familiar)))) return 3;
+            return favor >= 2f && familiar ? 2 : familiar ? 1 : 0;
+        }
+
+        private static string Intuition(int first) { return first >= 11 ? "第一眼觉得对方挺清爽顺眼。" :
+            first <= -12 ? "说不上来，总觉得有点不合拍。" : "印象淡淡的，想再相处看看。"; }
+
+        private static string Stance(int warmth) { return warmth <= -50 ? "明显反感，语气冷淡" :
+            warmth <= -26 ? "有些戒备，不急着亲近" : warmth >= 25 ? "自然热络" : "语气平常"; }
+
+        private static string Fit(string text, int limit)
+        {
+            return text.Length <= limit ? text : text.Substring(0, limit - 1) + "…";
+        }
+
+        private static string Panel(global::Character actor, AffinityPreference profile)
+        {
+            return Name(actor) + "，" + actor.Info.Age + "岁。性格 " +
+                global::Func.getMbtiDesc(profile.Personality[0], profile.Personality[1], profile.Personality[2], profile.Personality[3]) +
+                "，家境 " + global::Func.getFamilyWealthDesc(profile.Wealth) + "，最高技能 " +
+                (profile.Skill.Length == 0 ? "暂无" : profile.Skill + " " + profile.Stars + "星") + "，面板推断 " + profile.Traits;
+        }
+
+        internal static AffinityView View(global::Player player, global::Npc npc, string gossip = "")
+        {
+            JsonData root = Root();
+            if (root == null || !ValidPair(player, npc)) return AffinityView.Empty;
+            JsonData outgoing = ReadEdge(root, player, npc), incoming = ReadEdge(root, npc, player);
+            AffinityPreference own = Preference(root, player), other = Preference(root, npc);
+            int stage = Stage(player, npc, outgoing, incoming);
+            bool revealFirst = stage > 0 || Value(root, "debugIntuition") == 1;
+            string first = outgoing == null || !revealFirst ? "" : Intuition(Value(outgoing, "first"));
+            string ideal = AffinityPreferenceBuilder.Ideals[AffinityPreferenceBuilder.Dominant(other)];
+            string mood = Value(incoming, "moodUntil") > SocialSchedule.Now ? ModJsonFiles.String(incoming, "mood") : "";
+            int warmth = Value(incoming, "warmth");
+            int heart = Heart(incoming, npc, player);
+            var lines = new List<string>(5);
+            if (first.Length != 0) lines.Add("直觉 · " + first);
+            if (stage >= 2) lines.Add("偏好 · " + ideal);
+            if (stage >= 3)
+            {
+                lines.Add(Fit((other.NativeTraits ? "特质 · " : "性情 · ") + other.Traits, 23));
+                lines.Add(Fit(other.Portrait, 23));
+            }
+            if (stage >= 2 && mood.Length != 0) lines.Add("印象 · " + Fit(mood, 23));
+            var prompt = new StringBuilder("主观印象、审美与秘密关系\n");
+            prompt.Append("玩家直觉 ").AppendLine(first.Length == 0 ? "尚未显影" : first)
+                .Append("雷达 ").Append(stage).Append(" 阶").AppendLine(stage >= 2 ? "，知道对方偏爱" + ideal : "")
+                .Append("NPC 对玩家的态度 ").AppendLine(Stance(warmth));
+            if (stage >= 3) prompt.Append("NPC 的内心画像 ").Append(other.Traits).Append("。").AppendLine(other.Portrait);
+            if (mood.Length != 0) prompt.Append("短期情绪印记 ").AppendLine(mood);
+            if (heart >= HeartNotice) prompt.AppendLine(RomanceLimit(npc, player) <= 38 ?
+                "NPC 有一点青涩好感，可以害羞或期待多说两句。" : "NPC 想多相处一会儿，情感仍是单方面的。");
+            if (!string.IsNullOrEmpty(gossip)) prompt.Append("刚才已经听到的八卦 ").AppendLine(gossip);
+            prompt.Append("仅据这些事实调整语气。隐藏印象与私心只能体现在语气里，不公开数值、取向、未揭开的特质或未知传闻。");
+            return new AffinityView
+            {
+                Stage = stage, NpcWarmth = warmth, Hostile = warmth <= -26 || Value(outgoing, "warmth") <= -26,
+                CanGossip = npc.Info.Interpersonal.getFavorValue(player) >= 2f || npc.Info.Interpersonal.friendList.Contains(player)
+                    || npc.Info.Interpersonal.bestFriendList.Contains(player),
+                CardLines = lines.ToArray(), Prompt = prompt.ToString(),
+                KnownPersona = stage >= 3 ? "\n已熟悉的特质 " + other.Traits + "\n内心画像 " + other.Portrait : "",
+                WantsPlayerPortrait = !own.NativeTraits && string.IsNullOrEmpty(own.Generated),
+                WantsNpcPortrait = !other.NativeTraits && string.IsNullOrEmpty(other.Generated),
+                PlayerPanel = Panel(player, own), NpcPanel = Panel(npc, other)
+            };
+        }
+
+        internal static bool StorePortrait(global::Character actor, string sample)
+        {
+            if (string.IsNullOrEmpty(sample) || sample.Length > 110 || actor == null) return false;
+            JsonData root = Root();
+            if (root == null) return false;
+            AffinityPreference profile = Preference(root, actor);
+            if (profile.NativeTraits || !string.IsNullOrEmpty(profile.Generated)) return false;
+            string[] parts = sample.Replace('\r', ' ').Replace('\n', ' ').Split(new[] { '|' }, 2);
+            if (parts.Length != 2) return false;
+            string[] tags = parts[0].Split(new[] { '、', '，', ',' }, StringSplitOptions.RemoveEmptyEntries)
+                .Select(tag => tag.Trim()).Distinct(StringComparer.Ordinal).ToArray();
+            string description = parts[1].Trim();
+            if (tags.Length < 2 || tags.Length > 3 || tags.Any(tag => tag.Length < 2 || tag.Length > 8) ||
+                description.Length < 7 || description.Length > 40) return false;
+            JsonData entries = SocialSidecar.Section(root, "profiles");
+            JsonData row = SocialSidecar.Section(entries, Key(actor.cId));
+            row["inferred"] = string.Join("、", tags) + "|" + description;
+            Profiles.Remove(actor.cId);
+            SocialSidecar.Changed();
+            return true;
+        }
+
+        private static void Contact(JsonData row, int delta)
+        {
+            row["contacts"] = Math.Min(999, Value(row, "contacts") + 1);
+            Warm(row, delta);
+        }
+
+        internal static void Conversation(global::Player player, global::Npc npc, float favor, int attitude, string topic, bool sharp)
+        {
+            if (!ValidPair(player, npc)) return;
+            JsonData root = Root();
+            if (root == null) return;
+            JsonData outgoing = EnsureEdge(root, player, npc), incoming = EnsureEdge(root, npc, player);
+            int q = favor < 0f ? -3 : favor > 0f ? 2 : 0;
+            Contact(outgoing, sharp ? -5 : q);
+            Contact(incoming, sharp ? -10 : q + Math.Sign(attitude) * 2);
+            if (sharp || favor < 0)
+            {
+                incoming["heart"] = Math.Max(0, Heart(incoming, npc, player) - (sharp ? 8 : 2));
+                Mood(incoming, sharp ? "刚被顶了一句" : "刚才聊得不太舒服");
+            }
+            else if (favor > 0 || attitude > 0)
+            {
+                GrowFromConversation(root, player, npc, outgoing);
+                if (attitude > 0 && !string.IsNullOrEmpty(topic))
+                    Highlight(root, player, npc, "记得你聊起" + Fit(topic, 14), 2, true);
+                else GrowFromConversation(root, npc, player, incoming);
+            }
+            SocialSidecar.Changed();
+        }
+
+        private static void GrowFromConversation(JsonData root, global::Character from, global::Character to, JsonData edge)
+        {
+            int limit = RomanceLimit(from, to), now = SocialSchedule.Now;
+            if (limit == 0 || Value(edge, "warmth") < 8 ||
+                SocialSidecar.Int(edge, "lastWarmTalk", int.MinValue / 2) + 30 > now) return;
+            int match = Inspect(Preference(root, from), Preference(root, to)).Match;
+            if (match < 18) return;
+            edge["lastWarmTalk"] = now;
+            int previous = Value(edge, "heart");
+            edge["heart"] = Math.Min(limit, previous + Mathf.Clamp(match / 10, 2, 6));
+            if (previous < HeartNotice && Value(edge, "heart") >= HeartNotice) Mood(edge, "聊完还想着刚才那句话");
+        }
+        internal static void OnGift(global::Player player, global::Npc npc, float favor)
+        {
+            try { Conversation(player, npc, favor, 0, null, false); }
+            catch (Exception e) { Debug.LogWarning("[ZSM] [涌现社交] 记录赠礼印象 " + e.GetType().Name); }
+        }
+
+        private static void Mood(JsonData edge, string name)
+        {
+            edge["mood"] = name;
+            edge["moodUntil"] = SocialSchedule.Now + 90;
+        }
+
+        private static void Highlight(JsonData root, global::Player player, global::Npc npc, string text, int strength, bool favoriteTopic)
+        {
+            int maximum = RomanceLimit(npc, player);
+            if (maximum == 0) return;
+            AffinityPreference reader = Preference(root, npc);
+            Impression impression = Inspect(reader, Preference(root, player));
+            if (!favoriteTopic && (reader.Weights[2] < 19 || impression.Match < -3)) return;
+            JsonData edge = EnsureEdge(root, npc, player);
+            int now = SocialSchedule.Now;
+            string cooldown = favoriteTopic ? "lastTopic" : "lastHighlight";
+            if (Value(edge, "warmth") <= -26 ||
+                SocialSidecar.Int(edge, cooldown, int.MinValue / 2) + (favoriteTopic ? 30 : 75) > now) return;
+            edge[cooldown] = now;
+            edge["heart"] = Math.Min(maximum, Value(edge, "heart") + Mathf.Clamp(strength + reader.Weights[2] / 11, 2, 16));
+            Mood(edge, text);
+            SocialSidecar.Changed();
+            Debug.Log("[ZSM] [涌现社交] 高光印记 NPC " + npc.cId + " · " + text);
+        }
+
+        internal static void PlayerHighlight(global::Player player, string action, int strength)
+        {
+            if (player == null || player.locatedScene == null || string.IsNullOrEmpty(action)) return;
+            try
+            {
+                JsonData root = Root();
+                if (root == null) return;
+                Vector2 position = (Vector2)player.transform.position - player.posOffset;
+                foreach (global::Npc npc in player.locatedScene.currentNpcSet)
+                {
+                    if (npc == null || !npc.isActiveAndEnabled || SocialSchedule.HasMandatoryDuty(npc)) continue;
+                    Vector2 difference = (Vector2)npc.transform.position - npc.posOffset - position;
+                    if (Mathf.Abs(difference.y) >= 1.2f || Mathf.Abs(difference.x) > 7f) continue;
+                    Highlight(root, player, npc, "还在回想" + Fit(action, 22), strength, false);
+                }
+            }
+            catch (Exception e) { Debug.LogWarning("[ZSM] [涌现社交] 高光记录 " + e.GetType().Name); }
+        }
+
+        private static bool AssessPeers(JsonData root, global::Npc a, global::Npc b, bool spoke)
+        {
+            if (!ValidPair(a, b)) return false;
+            JsonData ab = ReadEdge(root, a, b), ba = ReadEdge(root, b, a);
+            JsonData aPeers = Outgoing(root, a.cId, false), bPeers = Outgoing(root, b.cId, false);
+            if (ab == null && aPeers != null && aPeers.Count >= AmbientPeers ||
+                ba == null && bPeers != null && bPeers.Count >= AmbientPeers) return false;
+            int now = SocialSchedule.Now;
+            if (!spoke && ab != null && ba != null && Value(ab, "peerAt") + 105 > now) return false;
+            AffinityPreference first = Preference(root, a), second = Preference(root, b);
+            Impression forward = Inspect(first, second), back = Inspect(second, first);
+            if (ab == null) ab = StartEdge(root, a, b, forward);
+            if (ba == null) ba = StartEdge(root, b, a, back);
+            PeerUpdate(a, b, ab, forward, now, spoke);
+            PeerUpdate(b, a, ba, back, now, spoke);
+            SocialSidecar.Changed();
+            return true;
+        }
+
+        private static void PeerUpdate(global::Npc source, global::Npc target, JsonData edge, Impression impression, int now, bool spoke)
+        {
+            int pull = (impression.Match - Value(edge, "warmth")) / 6;
+            Warm(edge, pull + (spoke && impression.Match > -10 ? 2 : 0));
+            if (spoke) edge["contacts"] = Math.Min(999, Value(edge, "contacts") + 1);
+            if (SocialSidecar.Int(edge, "peerAt", int.MinValue / 2) + 105 > now) return;
+            int limit = RomanceLimit(source, target);
+            int oldHeart = Math.Min(Value(edge, "heart"), limit);
+            int gain = impression.Match >= 17 && Value(edge, "warmth") > 4 ? Mathf.Clamp(impression.Match / 4, 4, 16) :
+                impression.Match < -12 ? -3 : 0;
+            edge["heart"] = Mathf.Clamp(oldHeart + gain, 0, limit);
+            edge["peerAt"] = now;
+            if (oldHeart < HeartNotice && Value(edge, "heart") >= HeartNotice) Mood(edge, "开始期待再次碰面");
+        }
+
+        internal static void PeerConversation(global::Npc a, global::Npc b)
+        {
+            JsonData root = Root();
+            if (root != null) AssessPeers(root, a, b, true);
+        }
+
+        private static int Index(int value, int count)
+        {
+            return (int)(AffinityPreferenceBuilder.Hash(unchecked((uint)value)) % (uint)count);
+        }
+
+        private static void SkillMoment(global::Player player, float now)
+        {
+            var action = player.actController == null ? null : player.actController.currentAct;
+            if (!ReferenceEquals(action, _observedAction))
+            {
+                _observedAction = action;
+                _actionStarted = now;
+                _reportedAction = false;
+            }
+            if (action == null || action.EffectInfo == null || _reportedAction || now - _actionStarted < 3f) return;
+            _reportedAction = true;
+            foreach (var effect in action.EffectInfo.effect_SkillExp)
+            {
+                global::Skill skill;
+                if (effect.name == null || !player.Info.skillDict.TryGetValue(effect.name.key, out skill) ||
+                    skill.level < PlayerPerceptionAnalyzer.AdvancedSkill) continue;
+                PlayerHighlight(player, "你展现的" + skill.skillName.text, 5);
+                break;
+            }
+        }
+
+        internal static void Tick(bool uiBusy)
+        {
+            float now = Time.unscaledTime;
+            if (now < _nextTick) return;
+            _nextTick = now + 5.5f;
+            JsonData root = Root();
+            global::GameWorldManager world = global::GameWorldManager.instance;
+            if (root == null || world == null) return;
+            global::Player player = global::GameWorld.Player;
+            if (player == null || player.locatedScene == null) return;
+            if (now >= _nextFlush)
+            {
+                _nextFlush = now + 15f;
+                SocialSidecar.TryFlush();
+            }
+            if (uiBusy || world.isGamePaused || world.gameAsideCount != 0) return;
+            SkillMoment(player, now);
+            _sample++;
+            if (_sample % 3 != 0)
+            {
+                Local.Clear();
+                foreach (global::Npc npc in player.locatedScene.currentNpcSet)
+                    if (npc != null && npc.isActiveAndEnabled && !SocialSchedule.HasMandatoryDuty(npc)) Local.Add(npc);
+                if (Local.Count > 1) SamplePeers(root, Local);
+                return;
+            }
+            if (now >= _nextRoster)
+            {
+                Schools.Clear();
+                foreach (global::Npc npc in world.characterManager.npcList)
+                {
+                    if (npc == null || npc.cId <= 0 || npc.Info == null || npc.Info.SchoolID <= 0) continue;
+                    List<global::Npc> group;
+                    int key = npc.Info.SchoolID;
+                    if (!Schools.TryGetValue(key, out group)) Schools[key] = group = new List<global::Npc>();
+                    group.Add(npc);
+                }
+                _nextRoster = now + 90f;
+            }
+            if (Schools.Count == 0) return;
+            int offset = Index(_sample, Schools.Count);
+            foreach (List<global::Npc> peers in Schools.Values)
+            {
+                if (offset-- != 0) continue;
+                if (peers.Count > 1) SamplePeers(root, peers);
+                break;
+            }
+        }
+
+        private static void SamplePeers(JsonData root, List<global::Npc> peers)
+        {
+            int index = Index(_sample + SocialSchedule.Now, peers.Count);
+            global::Npc first = peers[index];
+            for (int i = 0; i < Math.Min(4, peers.Count - 1); i++)
+            {
+                int other = (index + 1 + (Index(_sample, peers.Count - 1) + i) % (peers.Count - 1)) % peers.Count;
+                if (AssessPeers(root, first, peers[other], false)) break;
+            }
+        }
+
+        private struct Secret
+        {
+            internal global::Npc Actor, Target;
+            internal bool Crush;
+            internal int Strength;
+        }
+
+        private static List<Secret> Secrets(JsonData root, global::Npc teller = null)
+        {
+            var result = new List<Secret>();
+            JsonData edges = ModJsonFiles.Get(root, "edges");
+            var world = global::GameWorldManager.instance;
+            if (edges == null || !edges.IsObject || world == null) return result;
+            var people = new Dictionary<int, global::Npc>();
+            foreach (global::Npc npc in world.characterManager.npcList)
+                if (npc != null && npc.cId > 0) people[npc.cId] = npc;
+            foreach (string source in edges.Keys)
+            {
+                int id;
+                global::Npc actor;
+                if (!int.TryParse(source, out id) || !people.TryGetValue(id, out actor)) continue;
+                if (teller != null && teller != actor && !KnowsRumor(teller, actor, root)) continue;
+                JsonData peers = ModJsonFiles.Get(edges, source);
+                if (peers == null || !peers.IsObject) continue;
+                foreach (string target in peers.Keys)
+                {
+                    global::Npc npc;
+                    if (!int.TryParse(target, out id) || !people.TryGetValue(id, out npc)) continue;
+                    JsonData row = ModJsonFiles.Get(peers, target);
+                    int negative = Value(row, "warmth"), affection = Value(row, "heart");
+                    bool crush = affection >= HeartNotice && Heart(row, actor, npc) >= HeartNotice;
+                    if (crush || negative <= EnmityNotice)
+                        result.Add(new Secret { Actor = actor, Target = npc, Crush = crush, Strength = crush ? affection : -negative });
+                }
+            }
+            result.Sort((left, right) => right.Strength != left.Strength ? right.Strength.CompareTo(left.Strength) :
+                left.Actor.cId.CompareTo(right.Actor.cId));
+            return result;
+        }
+
+        private static bool KnowsRumor(global::Npc teller, global::Npc actor, JsonData root)
+        {
+            return teller.Info.Interpersonal.getKnownValue(actor) > .02f ||
+                Value(ReadEdge(root, teller, actor), "contacts") > 0 ||
+                teller.Info.SchoolID > 0 && teller.Info.SchoolID == actor.Info.SchoolID ||
+                teller.locatedScene != null && teller.locatedScene == actor.locatedScene;
+        }
+
+        internal static string AskGossip(global::Player player, global::Npc npc, int round)
+        {
+            JsonData root = Root();
+            if (root == null || !ValidPair(player, npc) || npc.Info.Interpersonal.getFavorValue(player) < 2f &&
+                !npc.Info.Interpersonal.friendList.Contains(player) && !npc.Info.Interpersonal.bestFriendList.Contains(player)) return "";
+            List<Secret> secrets = Secrets(root, npc);
+            if (secrets.Count == 0) return "";
+            Secret secret = secrets[(int)((uint)round % (uint)secrets.Count)];
+            string target = Name(secret.Target);
+            if (secret.Actor == npc)
+                return secret.Crush ? "只跟你说啊，我最近总想找" + target + "说两句。" :
+                    "我跟" + target + "话不投机，碰面客气一下就好。";
+            string subject = Name(secret.Actor);
+            return secret.Crush ? "你留心看，" + subject + "碰到" + target + "的时候，话都比平时多。" :
+                "我听说" + subject + "不太愿意跟" + target + "待在一块儿。";
+        }
+
+        internal static string TownGossip()
+        {
+            JsonData root = Root();
+            if (root == null) return "当前人生尚未载入。";
+            List<Secret> secrets = Secrets(root);
+            if (secrets.Count == 0) return "还没有形成可打听的秘密关系。";
+            var text = new StringBuilder();
+            text.Append("全镇已形成 ").Append(secrets.Count).AppendLine(" 条有向关系");
+            foreach (Secret secret in secrets)
+                text.Append(Name(secret.Actor)).Append(" → ").Append(Name(secret.Target))
+                    .AppendLine(secret.Crush ? "　暗恋" : "　反感");
+            return text.ToString();
+        }
+
+        internal static int GenerateScene(IEnumerable<global::Npc> scene)
+        {
+            JsonData root = Root();
+            if (root == null) return 0;
+            global::Npc[] people = scene.Where(npc => npc != null && npc.isActiveAndEnabled && npc.cId > 0)
+                .OrderBy(npc => npc.cId).ToArray();
+            int updates = 0;
+            for (int i = 0; i < people.Length; i++)
+            {
+                for (int step = 1; step <= Math.Min(AmbientPeers / 2, people.Length - 1); step++)
+                {
+                    int j = (i + step) % people.Length;
+                    global::Npc a = people[i], b = people[j];
+                    AssessPeers(root, a, b, false);
+                    bool forward = PrimeSecret(root, a, b), reverse = PrimeSecret(root, b, a);
+                    if (forward || reverse) updates++;
+                }
+            }
+            SocialSidecar.TryFlush();
+            return updates;
+        }
+
+        private static bool PrimeSecret(JsonData root, global::Npc from, global::Npc to)
+        {
+            JsonData edge = ReadEdge(root, from, to);
+            if (edge == null) return false;
+            int match = Inspect(Preference(root, from), Preference(root, to)).Match;
+            int limit = RomanceLimit(from, to);
+            if (match >= 17 && limit > 0 && Value(edge, "warmth") > 4 && Value(edge, "heart") < HeartNotice)
+            {
+                edge["heart"] = Math.Min(limit, HeartNotice + (match - 17) / 5);
+                Mood(edge, "开始期待再次碰面");
+            }
+            else if (match <= -30 && Value(edge, "warmth") > EnmityNotice)
+                edge["warmth"] = Math.Min(match, EnmityNotice);
+            else return false;
+            SocialSidecar.Changed();
+            return true;
+        }
+
+        internal static bool ShowHidden(bool toggle = false)
+        {
+            JsonData root = Root();
+            if (root == null) return false;
+            bool enabled = Value(root, "debugIntuition") == 1;
+            if (!toggle) return enabled;
+            root["debugIntuition"] = enabled ? 0 : 1;
+            SocialSidecar.Changed();
+            SocialSidecar.TryFlush();
+            return !enabled;
+        }
+
+        internal static string DebugChange(global::Player player, global::Npc npc, int command)
+        {
+            if (!ValidPair(player, npc)) return "请先选一名 NPC。";
+            JsonData root = Root();
+            if (root == null) return "社交记忆暂不可读。";
+            JsonData own = EnsureEdge(root, player, npc), other = EnsureEdge(root, npc, player);
+            string status;
+            switch (command)
+            {
+                case 0:
+                    int stage = (Stage(player, npc, own, other) + 1) % 4;
+                    own["debugStage"] = stage;
+                    status = "雷达已切换到 " + stage + " 阶。";
+                    break;
+                case 1:
+                    Profiles.Remove(player.cId);
+                    Profiles.Remove(npc.cId);
+                    AffinityPreference a = Preference(root, player), b = Preference(root, npc);
+                    CaptureFirst(own, Inspect(a, b));
+                    CaptureFirst(other, Inspect(b, a));
+                    own["debugStage"] = -1;
+                    status = "已重算双方的第一印象，并恢复自然雷达判定。";
+                    break;
+                case 2:
+                    own["warmth"] = other["warmth"] = -75;
+                    status = "已设为双向敌对。";
+                    break;
+                default:
+                    int left = RomanceLimit(player, npc), right = RomanceLimit(npc, player);
+                    if (left == 0 && right == 0) return "这对角色当前没有可用的心动方向。";
+                    own["heart"] = left;
+                    other["heart"] = right;
+                    if (right != 0) Mood(other, "最近想再见你一面");
+                    status = "已写入符合当前门槛的心动上限。";
+                    break;
+            }
+            SocialSidecar.Changed();
+            SocialSidecar.TryFlush();
+            return status;
+        }
+
+        internal static string InspectScene(global::Player player, IEnumerable<global::Npc> people)
+        {
+            JsonData root = Root();
+            if (root == null) return "社交记忆暂不可读。";
+            var text = new StringBuilder();
+            foreach (global::Npc npc in people)
+            {
+                if (!ValidPair(player, npc)) continue;
+                JsonData from = ReadEdge(root, player, npc), to = ReadEdge(root, npc, player);
+                AffinityPreference own = Preference(root, player), other = Preference(root, npc);
+                text.Append(Name(player)).Append(" ↔ ").Append(Name(npc)).Append(" #").Append(npc.cId)
+                    .Append("　雷达 ").Append(Stage(player, npc, from, to)).AppendLine(" 阶");
+                AppendTrace(text, player, npc, own, from);
+                AppendTrace(text, npc, player, other, to);
+                text.AppendLine();
+            }
+            return text.Length == 0 ? "当前场景没有可检查的对象。" : text.ToString();
+        }
+
+        private static void AppendTrace(StringBuilder text, global::Character source, global::Character target,
+            AffinityPreference preference, JsonData edge)
+        {
+            string orientation = preference.Orientation == AffinityOrientation.Opposite ? "异性恋" :
+                preference.Orientation == AffinityOrientation.Same ? "同性恋" : "双性恋";
+            text.Append(Name(source)).Append("　").Append(orientation).Append("　审美 ");
+            for (int i = 0; i < preference.Weights.Length; i++)
+                text.Append(AffinityPreferenceBuilder.Dimensions[i]).Append(' ').Append(preference.Weights[i]).Append("%　");
+            text.AppendLine().Append("雷区 ").AppendLine(AffinityPreferenceBuilder.Aversions(preference.Aversions))
+                .Append(preference.NativeTraits ? "原生特质 " : string.IsNullOrEmpty(preference.Generated) ? "面板推断 " : "AI 补全画像 ")
+                .Append(preference.Traits).Append("。").AppendLine(preference.Portrait);
+            if (edge == null) { text.AppendLine("尚未形成第一印象。"); return; }
+            text.Append("第一印象 ").AppendLine(Intuition(Value(edge, "first")))
+                .Append("表层 容貌 ").Append(Value(edge, "look")).Append("　卫生 ").Append(Value(edge, "clean"))
+                .Append("　家境 ").Append(Value(edge, "status")).Append("　MBTI ").Append(Value(edge, "similarity"))
+                .Append("　综合 ").Append(Value(edge, "first")).Append("　命中 ")
+                .AppendLine(AffinityPreferenceBuilder.Aversions((AffinityAversion)Value(edge, "conflict")))
+                .Append("友善/厌恶 ").Append(Value(edge, "warmth")).Append("　心动 ").Append(Heart(edge, source, target))
+                .Append('/').Append(RomanceLimit(source, target)).Append("　相处次数 ").AppendLine(Value(edge, "contacts").ToString());
+        }
+    }
+
+    internal static class GiftMemory
+    {
+        internal const string FileName = SocialSidecar.Name;
+        private const double QuantityTolerance = .0001;
+        internal static string ActivePath { get { return SocialSidecar.PathName; } }
+
+        private enum Rating { Dislike = -1, Neutral = 0, Like = 1 }
 
         internal static string[] ProfileLines(string life, int npcId, int page, out int pages)
         {
@@ -4677,14 +5885,14 @@ namespace ZhongShengMod
             pages = 0;
             try
             {
-                JsonData npc = ModJsonFiles.Get(ModJsonFiles.Get(Open(ActivePath, life), "gifts"), Key(npcId));
+                JsonData npc = ModJsonFiles.Get(ModJsonFiles.Get(SocialSidecar.Open(life), "gifts"), Key(npcId));
                 JsonData items = ModJsonFiles.Get(npc, "items");
                 if (items == null || !items.IsArray) return lines;
                 var names = new[] { new List<string>(3), new List<string>(3), new List<string>(3) };
                 for (int i = 0; i < items.Count; i++)
                 {
                     JsonData entry = items[i];
-                    int rating = ReadInt(entry, "rating", 9);
+                    int rating = SocialSidecar.Int(entry, "rating", 9);
                     if (rating < -1 || rating > 1) continue;
                     int group = 1 - rating;
                     string name = ModJsonFiles.String(entry, "name");
@@ -4749,22 +5957,19 @@ namespace ZhongShengMod
             string recordKey = id + "/" + condition;
             var info = npc.Info.InteractiveInfo;
             bool wanted = condition.Length == 0 && info.isWantItem(item);
-            JsonData root = Open(ActivePath, life) ?? Object();
-            root["version"] = 1;
-            root["lifeId"] = life;
-            JsonData gifts = ModJsonFiles.Get(root, "gifts") ?? Object();
-            root["gifts"] = gifts;
+            JsonData root = SocialSidecar.Open(life);
+            JsonData gifts = SocialSidecar.Section(root, "gifts");
             string npcKey = Key(npc.cId);
             JsonData record = ModJsonFiles.Get(gifts, npcKey);
-            if (record == null || !record.IsObject) record = Object();
+            if (record == null || !record.IsObject) record = SocialSidecar.Object();
             int day = global::GameWorld.Time.totalSecond / 86400;
-            int previous = ReadInt(record, "day", -1) == day ? Math.Max(0, ReadInt(record, "count", 0)) : 0;
+            int previous = SocialSidecar.Int(record, "day", -1) == day ? Math.Max(0, SocialSidecar.Int(record, "count")) : 0;
             JsonData older = ModJsonFiles.Get(record, "items");
             bool liked = wanted;
             if (!liked && condition.Length == 0 && older != null && older.IsArray)
                 for (int i = 0; i < older.Count; i++)
                     if (ModJsonFiles.String(older[i], "key") == recordKey &&
-                        ReadInt(older[i], "rating", 0) == (int)Rating.Like) { liked = true; break; }
+                        SocialSidecar.Int(older[i], "rating") == (int)Rating.Like) { liked = true; break; }
 
             float favor = rotten ? -.5f : spoiled ? -.2f : leftover ? -.1f : liked ? .4f :
                 item.classId == 1 ? .05f + .02f * level : Mathf.Clamp(global::GameWorldManager.instance.getItemSellCost(item) * .004f, .01f, .3f);
@@ -4790,7 +5995,7 @@ namespace ZhongShengMod
             npc.Info.FeelingValue.addValue(favor < 0 ? (rotten ? -5 : -3) : Math.Max(1, (liked ? 4 : 2) * intensity));
             if (favor > 0) player.Info.FeelingValue.addValue(intensity);
 
-            var entry = Object();
+            var entry = SocialSidecar.Object();
             entry["key"] = recordKey;
             entry["name"] = condition.Length == 0 ? name : name + "（" + condition + "）";
             entry["rating"] = (int)(favor < 0 ? Rating.Dislike : liked ? Rating.Like : Rating.Neutral);
@@ -4804,7 +6009,9 @@ namespace ZhongShengMod
             record["count"] = Math.Min(999, previous + 1);
             record["items"] = items;
             gifts[npcKey] = record;
-            try { ModJsonFiles.Write(ActivePath, root); }
+            SocialSidecar.Changed();
+            AffinityGraph.OnGift(player, npc, favor);
+            try { SocialSidecar.Flush(); }
             catch (Exception e)
             {
                 Debug.LogWarning("[ZSM] [赠礼] 到账已结算，记忆写入失败 " + e.GetType().Name + " · " + e.Message);
@@ -5009,6 +6216,7 @@ namespace ZhongShengMod
     internal sealed class DialogueTurn
     {
         internal readonly string Line, Error;
+        internal string PlayerPortrait, NpcPortrait;
         internal readonly DialogueOption[] Replies;
         internal readonly float Favor, PatienceCost;
         internal readonly double PlayerMood, NpcMood;
@@ -5040,6 +6248,16 @@ namespace ZhongShengMod
 
     internal sealed class RuleDialogueProvider : ITopicProvider, IDialogueProvider
     {
+        internal DialogueTurn Unfriendly(DialogueContext context, bool contrary)
+        {
+            string line;
+            if (context.Npc.Age < 12)
+                line = contrary ? "我有我的想法嘛，你别老顶我。" : "哦，那我去找别人玩啦。";
+            else if (context.Affinity.NpcWarmth <= -45)
+                line = contrary ? "咱俩聊不到一块儿，到这儿吧。" : "听出来了。那就先不聊。";
+            else line = contrary ? "有不同想法可以慢慢说。你刚才那句有点冲。" : "你忙的话，我下次再来。";
+            return new DialogueTurn(line, favor: contrary ? -.075f : -.04f, npcMood: contrary ? -3 : -2, patienceCost: .1f);
+        }
         private sealed class Voice
         {
             private readonly string _child, _teen, _adult;
@@ -5334,6 +6552,8 @@ namespace ZhongShengMod
             int age = context.Npc.Age;
             string line = script.Opening.ForAge(age).Replace("{话题}", topic.Title);
             if (IsRestroomContext(context)) return (age < 12 ? "嘘，这儿有点怪，我们小声说。" : "这儿聊天有点尴尬，咱们小声点。") + line;
+            if (context.Affinity.NpcWarmth <= -45) return age < 12 ? "有话你就说嘛，我等会儿还要去玩。" : "我只空一会儿。你想聊什么？";
+            if (context.Affinity.NpcWarmth <= -26) return (age < 12 ? "嗯？好吧，你先说。" : "你先说吧，我听着。") + line;
             if (topic.PlayerLevel >= PlayerPerceptionAnalyzer.AdvancedSkill && topic.Attitude >= 0 &&
                 UnityEngine.Random.value < .42f)
                 line = SkillImpression(topic, age) + line;
@@ -5872,7 +7092,8 @@ namespace ZhongShengMod
             var line = new Dictionary<string, object> { { "type", "string" }, { "minLength", 1 }, { "maxLength", free ? 48 : 22 } };
             var favor = new Dictionary<string, object> { { "type", "integer" }, { "minimum", -5 }, { "maximum", 8 } };
             var mood = new Dictionary<string, object> { { "type", "integer" }, { "minimum", -2 }, { "maximum", 2 } };
-            var fields = new Dictionary<string, object> { { "l", line } };
+            var portrait = new Dictionary<string, object> { { "type", "string" }, { "maxLength", 90 } };
+            var fields = new Dictionary<string, object> { { "l", line }, { "p", portrait }, { "n", portrait } };
             string[] required;
             if (free)
             {
@@ -5900,6 +7121,19 @@ namespace ZhongShengMod
             };
         }
 
+        internal static string AffinityPrompt(DialogueContext context)
+        {
+            AffinityView view = context.Affinity;
+            if (view == AffinityView.Empty) return "";
+            var text = new StringBuilder(view.Prompt);
+            if (view.WantsPlayerPortrait || view.WantsNpcPortrait)
+                text.AppendLine().Append("人物面板缺少固有特质时，可随本轮 JSON 追加画像。仅写两个到三个简短性情标签和一句描述，")
+                    .Append("格式为「标签一、标签二|一句约20字的描述」，不要把画像念进台词。只依据面板，勿猜经历、家庭秘密或取向。");
+            if (view.WantsPlayerPortrait) text.AppendLine().Append("用可选字段 p 表示玩家画像。面板 ").Append(view.PlayerPanel);
+            if (view.WantsNpcPortrait) text.AppendLine().Append("用可选字段 n 表示 NPC 画像。面板 ").Append(view.NpcPanel);
+            return text.ToString();
+        }
+
         private static string BuildRequest(Request request, bool repair = false)
         {
             DialogueContext context = request.Context;
@@ -5921,6 +7155,8 @@ namespace ZhongShengMod
             if (context.Perception.Prompt.Length != 0)
                 system += "\nNPC 可能留意到玩家的显著特征，谈话合适时自然带出一项，不念等级，不编造见过的事。\n" +
                     context.Perception.Prompt;
+            string affinity = AffinityPrompt(context);
+            if (affinity.Length != 0) system += "\n" + affinity;
             if (!string.IsNullOrEmpty(context.PersonaSupplement)) system += "\n自定义补充\n" + context.PersonaSupplement;
             if (RuleDialogueProvider.IsRestroomContext(context)) system += "\n在洗手间，低声说话，避开饮食话题。";
             var messages = new List<Dictionary<string, object>>();
@@ -5945,7 +7181,8 @@ namespace ZhongShengMod
             var body = new Dictionary<string, object>
             {
                 { "model", request.Model }, { "messages", messages }, { "stream", false },
-                { "max_tokens", repair ? (free ? 320 : 640) : (free ? 192 : 420) }
+                { "max_tokens", (repair ? (free ? 320 : 640) : (free ? 192 : 420)) +
+                    (context.Affinity.WantsPlayerPortrait || context.Affinity.WantsNpcPortrait ? 144 : 0) }
             };
             if (request.Settings.Completions.IsLoopback && request.Model.StartsWith("qwen", StringComparison.OrdinalIgnoreCase))
             {
@@ -6002,7 +7239,7 @@ namespace ZhongShengMod
             catch (FormatException) { throw new IncompleteReplyException("模型未返回完整的对话 JSON" + details); }
             catch (JsonException) { throw new IncompleteReplyException("模型未返回完整的对话 JSON" + details); }
             string line = context.Social.Correct(ReadLine(turn["l"], free ? 100 : 48), context.Player, false);
-            if (free) return Outcome(line, turn["f"], turn["m"]);
+            if (free) return WithPortrait(Outcome(line, turn["f"], turn["m"]), turn, context.Affinity);
             JsonData options = turn["o"];
             if (options == null || !options.IsArray || options.Count != 3) throw new FormatException();
             var replies = new DialogueOption[3];
@@ -6016,7 +7253,14 @@ namespace ZhongShengMod
                 string next = context.Social.Correct(ReadLine(option[1], 48), context.Player, false);
                 replies[i] = new DialogueOption(reply, Outcome(next, option[2], option[3]));
             }
-            return new DialogueTurn(line, replies);
+            return WithPortrait(new DialogueTurn(line, replies), turn, context.Affinity);
+        }
+
+        private static DialogueTurn WithPortrait(DialogueTurn result, JsonData reply, AffinityView view)
+        {
+            if (view.WantsPlayerPortrait) result.PlayerPortrait = ModJsonFiles.String(reply, "p");
+            if (view.WantsNpcPortrait) result.NpcPortrait = ModJsonFiles.String(reply, "n");
+            return result;
         }
 
         private sealed class IncompleteReplyException : FormatException
@@ -6888,6 +8132,7 @@ namespace ZhongShengMod
 
         private static void CopySidecars(string from, string to)
         {
+            if (from == GameDir) SocialSidecar.Flush();
             foreach (string name in SocialSidecars)
             {
                 string source = from == GameDir ? ActiveSidecar(name) : Path.Combine(from, name);
@@ -6954,6 +8199,7 @@ namespace ZhongShengMod
                 if (source != null && File.Exists(source)) Directory.CreateDirectory(Path.GetDirectoryName(active));
                 ReplaceFile(source, active);
             }
+            SocialSidecar.Reset();
             if (incoming == null) return;
             foreach (string log in Directory.GetFiles(incoming, "*.glog"))
                 ReplaceFile(log, Path.Combine(GameDir, Path.GetFileName(log)));
@@ -9044,6 +10290,7 @@ namespace ZhongShengMod
             if (settle && a != null && b != null)
             {
                 a.Info.Interpersonal.addFavorValue(b, pair.Spoken >= 4 ? .025f : .01f, true, false);
+                AffinityGraph.PeerConversation(a, b);
                 Debug.Log("[ZSM] [NPC互聊] 已结算 " + a.cId + " / " + b.cId + " · " + pair.Spoken + " 句");
             }
         }
