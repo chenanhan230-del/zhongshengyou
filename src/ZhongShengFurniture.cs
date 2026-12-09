@@ -81,6 +81,7 @@ namespace ZhongShengFurniture
         private Texture2D _noteTexture;
         private Sprite _noteIcon;
         private static Func<Npc, int> _holdAudience;
+        private static Action<Player, string, int> _reportHighlight;
         private static Func<Npc, int, int> _audienceStatus;
         private static Action<Npc, int> _releaseAudience;
         private static bool _audienceBridgeChecked;
@@ -625,6 +626,11 @@ namespace ZhongShengFurniture
             {
                 Reward(8 + completed.Tier * 4, 2 + completed.Tier, "曲终");
                 if (_isCanon) FinishCanon();
+                if (completed.Tier >= 4)
+                {
+                    BindAudience();
+                    if (_reportHighlight != null) _reportHighlight(_player, "你弹的《" + completed.Title + "》", completed.Tier + 3);
+                }
                 Debug.Log("[ZSF] song complete · " + completed.Title + " sounded=" + _playedNotes);
             }
         }
@@ -681,6 +687,9 @@ namespace ZhongShengFurniture
                 _holdAudience = (Func<Npc, int>)Delegate.CreateDelegate(typeof(Func<Npc, int>), hold);
                 _audienceStatus = (Func<Npc, int, int>)Delegate.CreateDelegate(typeof(Func<Npc, int, int>), status);
                 _releaseAudience = (Action<Npc, int>)Delegate.CreateDelegate(typeof(Action<Npc, int>), release);
+                MethodInfo report = loader.GetMethod("ReportPlayerHighlight", new[] { typeof(Player), typeof(string), typeof(int) });
+                if (report != null)
+                    _reportHighlight = (Action<Player, string, int>)Delegate.CreateDelegate(typeof(Action<Player, string, int>), report);
                 return;
             }
         }
