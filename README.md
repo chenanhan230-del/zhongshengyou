@@ -1,4 +1,4 @@
-# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.4-alpha
+# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.5-alpha
 
 > 纯原创玩法扩展，以托管 DLL 形式在玩家**自有的合法本地环境**（游戏 v1.1.26）中加载。
 > An original gameplay extension loaded as a managed DLL into the player's **own legally obtained local copy** of the game (v1.1.26).
@@ -21,6 +21,8 @@
 | **跨场景同行与邀约** | 可跨场景同行，陪坐只找同层近处的空座，读书、玩耍、看电视和用餐会同步表现。 |
 | **赠礼与喜好记忆** | 用原版选物框送礼，双方背包到账后才结算。同日连送的增益递减，已发现的礼物喜好显示在 NPC 档案，并随槽位保存。 |
 | **好恶与心动图谱** | 角色按面板特征形成各自的直觉和喜恶。随着熟悉，档案逐步显示理想型线索与性情。朋友可打听真实生成的暗恋或反感，GM 有图谱透视、阶数切换和 AI 画像预览。 |
+| **约会与恋人关系** | 双方满 12 岁且符合关系门槛时，可在众生市已解锁的公共景点约会。两次约会后，友情与双向心动达标即可送出信物，纪念日随槽位保存。听到暗恋八卦后，可按自己的关系选择较劲或撮合。 |
+| **情绪印记与目击事件** | 迟到、晚归、低卫生及才艺表现会引起附近 NPC 的反应。情绪印记按游戏时间过期，并影响后续社交判断和对话。GM 提供约会、信物、情敌及事件测试入口。 |
 | **日程与空闲窗口** | 手机联系人显示课间、放学、休息日或下课时间，邀约预留返程。上课、工作、睡眠和用餐优先于同行、做客、围观和闲聊。 |
 | **随身手机** | 满 8 岁或带有通讯电子物品时解锁。竖版手机可查看联系人状态与位置、收发邀约、请亲友过来或选已解锁的公共场所。电脑菜单中有同尺寸的邀约格。 |
 | **多存档管理** | 多槽位暂存、读取、删除与清理，不影响原生存档格式。 |
@@ -102,7 +104,9 @@ A gameplay extension for **The Lives** (众生游). The release includes the ori
 - **AI dialogue** — works with any **OpenAI-compatible** endpoint: local llama.cpp / Ollama / vLLM, or a cloud service. Default base `http://127.0.0.1:8081/v1`, default model `qwen4-35b`. The **default API key is an empty string** — set your own in the in-game settings panel on first use.
 - **Cross-scene companionship & invitations** — talk and sit together nearby, with mirroring for reading, play, watching TV, or meals.
 - **Gift preferences and schedules** — confirmed transfers unlock a record in the NPC profile, and repeated gifts earn less favor on the same day. The phone shows school and free periods and reserves return time for invitations. Piano listeners yield to work, school, sleep, and meals.
-- **Emergent affinity** — first impressions, friendship and crushes are directional and saved per life. Get to know someone to discover what they value, or ask a friend about relationships that have actually formed in town.
+- **Emergent affinity** — first impressions, friendship and crushes are directional and saved per life. Get to know someone to discover what they value, or ask a friend about relationships that have actually formed in Zhongsheng City.
+- **Dates and keepsakes** — eligible characters aged 12 or older can meet at unlocked venues. Two completed dates and mutual fondness can unlock a keepsake confession. Relationships and anniversaries follow the save slot.
+- **Moodlets and eyewitness reactions** — lateness, curfews, low hygiene and talent can leave temporary impressions that shape later dialogue.
 - **Handset** — unlocks at age 8 or with a matching electronic item. Browse contacts, invite visitors, or accept invitations to public places. Computer furniture offers another entry point.
 - **Multi-slot save management** — save, load, delete and prune scratch slots without touching the vanilla save format.
 
