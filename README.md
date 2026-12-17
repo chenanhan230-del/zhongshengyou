@@ -7,6 +7,8 @@
 
 ## 中文
 
+**[自愿赞助开发（微信支付）](SUPPORT.md)**
+
 ### 这是什么
 
 《众生游》的玩法扩展 MOD。仓库提供各插件的原创 C# 源码、托管 DLL 和加载脚本。
@@ -92,6 +94,8 @@ MIT，见 [LICENSE](LICENSE)。
 ---
 
 ## English
+
+**[Support development (optional, WeChat Pay)](SUPPORT.md#english)**
 
 ### What this is
 
