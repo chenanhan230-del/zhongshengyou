@@ -33,6 +33,7 @@ mkdir -p "$BUILD"
 csc.exe /target:library /out:"$BUILD/ZhongShengMod.dll" src/ZhongShengMod.cs
 # 家具插件单独编译，加入本地的游戏及 Unity 程序集引用，包含 UnityEngine.AudioModule.dll
 csc.exe /target:library /out:"$BUILD/ZhongShengFurniture.dll" src/ZhongShengFurniture.cs
+csc.exe /target:library /out:"$BUILD/ZhongShengWorldEvents.dll" src/ZhongShengWorldEvents.cs
 ```
 
 编译后立刻做一次冒烟验证：把 DLL 推到设备、跑加载脚本、确认 `Loader.Init` 与 Hook 安装成功（详见仓库外部的测试清单）。
@@ -45,6 +46,7 @@ csc.exe /target:library /out:"$BUILD/ZhongShengFurniture.dll" src/ZhongShengFurn
 # 只复制本次重编的插件
 cp "$BUILD/ZhongShengMod.dll" dist/ZhongShengMod.dll
 cp "$BUILD/ZhongShengFurniture.dll" dist/ZhongShengFurniture.dll
+cp "$BUILD/ZhongShengWorldEvents.dll" dist/ZhongShengWorldEvents.dll
 # 加载脚本有改动时同步
 cp <新脚本> scripts/patch.js
 cp <新脚本> scripts/launch.sh
@@ -52,14 +54,14 @@ cp <新脚本> scripts/launch.sh
 
 ## 4. 生成 SHA256SUMS.txt
 
-校验清单覆盖两份 DLL、两份加载脚本和两份源码。每行格式为 `<hash>  <path>`，中间留两个空格。
+校验清单覆盖三份 DLL、三份脚本和三份源码。每行格式为 `<hash>  <path>`，中间留两个空格。
 
 ```bash
 cd release-github-alpha   # 仓库根
-sha256sum dist/ZhongShengMod.dll dist/ZhongShengFurniture.dll scripts/patch.js scripts/launch.sh src/ZhongShengMod.cs src/ZhongShengFurniture.cs > SHA256SUMS.txt
+sha256sum dist/ZhongShengMod.dll dist/ZhongShengFurniture.dll dist/ZhongShengWorldEvents.dll scripts/patch.js scripts/launch.sh scripts/check-local-llm-lan.ps1 src/ZhongShengMod.cs src/ZhongShengFurniture.cs src/ZhongShengWorldEvents.cs > SHA256SUMS.txt
 ```
 
-写完后运行自校验，确认六项全部通过。
+写完后运行自校验，确认九项全部通过。
 
 ```bash
 sha256sum -c SHA256SUMS.txt
@@ -152,3 +154,4 @@ Releases → Draft a new release → 选 tag `v0.1.1` → 填标题/正文 → �
 | v0.1.3-alpha | 2026-12-08 | 核对赠礼到账与槽位喜好记忆、NPC 日程仲裁、手机课表与返程窗口、卡农围观驻足 |
 | v0.1.4-alpha | 2026-12-09 | 双向第一印象、四阶雷达、友善与心动双轴、NPC 八卦及图谱调试 |
 | v0.1.5-alpha | 2026-12-10 | 众生市地名、情绪印记、约会与信物、情敌与撮合、世界事件目击反应 |
+| v0.1.6-alpha | 2026-12-10 | 本地 Qwen 双路由、独立 JSON 事件插件、公开互动目击与 NPC 自主演出 |

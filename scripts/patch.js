@@ -50,6 +50,33 @@ function invokeFurniture() {
   }
 }
 
+function invokeWorldEvents() {
+  var path = '/data/local/tmp/zs_world_events.dll';
+  try {
+    var file;
+    try { file = new File(path, 'rb'); } catch (_) { return; }
+    file.close();
+    var assembly = new NativeFunction(FN['mono_domain_assembly_open'], 'pointer', ['pointer', 'pointer'])(
+      DOMAIN, Memory.allocUtf8String(path));
+    if (assembly.isNull()) throw new Error('无法打开世界事件程序集');
+    var image = new NativeFunction(FN['mono_assembly_get_image'], 'pointer', ['pointer'])(assembly);
+    var type = new NativeFunction(FN['mono_class_from_name'], 'pointer', ['pointer', 'pointer', 'pointer'])(
+      image, Memory.allocUtf8String('ZhongShengWorldEvents'), Memory.allocUtf8String('Loader'));
+    if (type.isNull()) throw new Error('世界事件 Loader 类不存在');
+    var init = new NativeFunction(FN['mono_class_get_method_from_name'], 'pointer', ['pointer', 'pointer', 'int'])(
+      type, Memory.allocUtf8String('Init'), 0);
+    if (init.isNull()) throw new Error('世界事件 Loader.Init 不存在');
+    var exception = Memory.alloc(Process.pointerSize);
+    exception.writePointer(ptr(0));
+    new NativeFunction(FN['mono_runtime_invoke'], 'pointer', ['pointer', 'pointer', 'pointer', 'pointer'])(
+      init, ptr(0), ptr(0), exception);
+    if (!exception.readPointer().isNull()) throw new Error('世界事件初始化抛出托管异常');
+    L('[world-events] ZhongShengWorldEvents.Loader.Init ok');
+  } catch (e) {
+    L('[world-events] ' + e);
+  }
+}
+
 function invokeMod(gameImage) {
   try {
     var asm = new NativeFunction(FN['mono_domain_assembly_open'], 'pointer', ['pointer', 'pointer'])(
@@ -325,6 +352,7 @@ function tryMod() {
       try { new NativeFunction(FN['mono_thread_attach'], 'pointer', ['pointer'])(DOMAIN); } catch (e) { }
       invokeMod(img);
       invokeFurniture();
+      invokeWorldEvents();
     }
   });
 }
