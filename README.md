@@ -1,4 +1,4 @@
-# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.5-alpha
+# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.6-alpha
 
 > 纯原创玩法扩展，以托管 DLL 形式在玩家**自有的合法本地环境**（游戏 v1.1.26）中加载。
 > An original gameplay extension loaded as a managed DLL into the player's **own legally obtained local copy** of the game (v1.1.26).
@@ -19,7 +19,7 @@
 | --- | --- |
 | **120 FPS 解锁** | 关闭 vSync 并锁定 120 帧；同时按调用点特征定向旁路系统动态帧率休眠（MIUI `libmigui` 的 `doDynamicFps`），避免系统把帧率压回 60。校验失败即放弃，不动系统库。 |
 | **原生云朵社交** | 对话选项环绕主角，NPC 资料显示在左上角。NPC 可互相走近聊天，也会在主角空闲时搭话。接下 NPC 主动发出的邀请即可开始聊，自动赠礼关闭。 |
-| **AI 对话** | 任何 **OpenAI 兼容**端点都能接：本地 llama.cpp / Ollama / vLLM，或云端服务。默认 `http://127.0.0.1:8081/v1`，默认模型 `qwen4-35b`。**默认 API Key 为空字符串**，首次使用请自行在游戏内配置面板填写。 |
+| **AI 对话** | 任何 **OpenAI 兼容**端点都能接：本地 llama.cpp / Ollama / vLLM，或云端服务。默认 `http://127.0.0.1:8081/v1`，默认模型 `qwen4-35b-a3b`。**默认 API Key 为空字符串**，首次使用请自行在游戏内配置面板填写。 |
 | **跨场景同行与邀约** | 可跨场景同行，陪坐只找同层近处的空座，读书、玩耍、看电视和用餐会同步表现。 |
 | **赠礼与喜好记忆** | 用原版选物框送礼，双方背包到账后才结算。同日连送的增益递减，已发现的礼物喜好显示在 NPC 档案，并随槽位保存。 |
 | **好恶与心动图谱** | 角色按面板特征形成各自的直觉和喜恶。随着熟悉，档案逐步显示理想型线索与性情。朋友可打听真实生成的暗恋或反感，GM 有图谱透视、阶数切换和 AI 画像预览。 |
@@ -34,6 +34,7 @@
 
 ```sh
 adb push dist/ZhongShengMod.dll   /data/local/tmp/zs_mod_cs.dll
+adb push dist/ZhongShengWorldEvents.dll /data/local/tmp/zs_world_events.dll
 adb push scripts/patch.js        /data/adb/zhongsheng/patch.js
 adb push scripts/launch.sh       /data/adb/zhongsheng/launch.sh
 su -c "sh /data/adb/zhongsheng/launch.sh"
@@ -42,6 +43,29 @@ su -c "sh /data/adb/zhongsheng/launch.sh"
 - 运行日志：`/data/local/tmp/zs_alpha.log`
 - 设备侧启动日志：`/data/adb/zhongsheng/last.log`
 - 想换注入器路径，改 `launch.sh` 里的 `INJ=` 一行即可。
+
+### 本地 Qwen 与无线连接
+
+在 GM → AI 设置选择「一键切换本地 Qwen4-35B-A3B」。已有自定义配置保留到手动切换为止，切换时会覆盖当前端点并清空密钥，请自行保管旧配置。预设使用 30 秒超时，服务端自行加载 128K 上下文。客户端识别唯一的同系列量化后缀。回复长度仍按对话类型限制。
+
+- USB 模式使用 `adb reverse tcp:8081 tcp:8081`。每次请求前最多探测回环端点 800 ms，失败后尝试电脑局域网地址。未配置局域网地址时只使用 USB。
+- Wi-Fi 模式需要手机能访问电脑的私网 IPv4。填写电脑 IP 或带端口和路径的完整 URL，点「测试本地模型连通」查看路由与耗时。配置文件 `ai_config.json` 中的 `localMode`、`LocalUsbUrl`、`LocalLanUrl` 对应本地模式和两条路由。无线传输使用明文 HTTP，仅在可信网络使用。
+- 在 Windows 上运行 `./scripts/check-local-llm-lan.ps1` 查看地址、监听范围和专用网络规则示例。若模型只监听回环，可在可信家庭网络运行 `./scripts/check-local-llm-lan.ps1 -LocalAddress <电脑IPv4> -RelayPhone <手机IPv4>`。需要 Python 3，仅转发这台手机的模型列表与对话请求，关闭进程后停止。电脑和模型服务必须保持运行。IP 变化时请更新配置。
+
+### 世界事件引擎
+
+将 `dist/ZhongShengWorldEvents.dll` 推送至 `/data/local/tmp/zs_world_events.dll`，更新主插件和加载脚本，冷启动读档。启动器若从其他目录复制旧主插件，请同时更新它的来源文件。独立事件 DLL 缺失时主插件继续工作。
+
+首次启动在游戏持久化目录 `files/ModEvents` 生成 `city.json`，提供十条原创规则。每 5 秒检查文件时间和大小，也可用 GM → 世界事件引擎调试手动重载、翻页或模拟。建议先备份，模拟会写入本局关系与情绪，不推进自然事件的冷却或解锁链。场内须有足够清醒且日程允许的 NPC。
+
+规则包采用 UTF-8，根对象包含整数 `schemaVersion` 1 和 `events` 数组。每包最多 128 KiB，总计最多 48 包、256 条。重复 ID、越界参数、未知字段或无效链会保留上次成功载入的整组规则。正在演出的事件沿用开始时的版本。
+
+- `id` 以英文字母开头，可用字母、数字、下划线、点、短横线，最长 40 字符。优先级 `priority` 为 −100 到 100，同级按 ID 排序。`cooldown` 为每个人生独立的游戏分钟数，范围 1–10080。
+- `conditions` 支持区域 `area`（school、neighborhood、any）、`sceneIds` 整数数组、双方 `minAge/maxAge` 和 `window`（BeforeSchool、Recess、AfterSchool、RestDay、Free）。区域依据本地化名称与主角住宅识别，精确选址请用 ID。
+- 关系条件按第一位说话者对第二位计算。可填 `minFriendship/maxFriendship`、`minHeart/maxHeart`、`minHostility/maxHostility` 以及布尔 `crush`。`rival` 表示第一位与主角是情敌。`moodlet` 取有效印记来源或类型，`skill` 为技能名或键，`stars` 为最低星级。
+- `outcomes.lines` 为双方交替说出的 2–6 句话，每句最多 42 字。`friendship`、`heart`、`hostility` 向双方结算，心动仍受原有资格限制。`moodlet` 是印记内容，`mood` 为修正量，`minutes` 为持续时间。A 的 `outcomes.unlock` 写 B 的 ID，B 的 `conditions.requires` 写 A 的 ID，完成 A 后本人生解锁 B。
+- 公开送礼、信物和敌对行动由主插件发出通知，附近至多两名清醒目击者离线回应。NPC 自主事件使用规则包，附近玩家可以围观、解围或搭话。短期印记随社交存档保存，后续聊天可读取。事件演出本身不消耗模型请求。
+
 
 ### 钢琴扩展
 
@@ -85,7 +109,7 @@ sha256sum -c SHA256SUMS.txt
 
 ### 从源码构建
 
-`src/ZhongShengMod.cs` 与 `src/ZhongShengFurniture.cs` 各自编译为同名 DLL。构建使用游戏自带的 Mono / Unity 程序集，家具 DLL 还需引用 `UnityEngine.AudioModule.dll`。
+`src/ZhongShengMod.cs` 、`src/ZhongShengFurniture.cs` 与 `src/ZhongShengWorldEvents.cs` 各自编译为同名 DLL。构建使用游戏自带的 Mono / Unity 程序集，家具 DLL 还需引用 `UnityEngine.AudioModule.dll`。
 
 ### 许可
 
@@ -105,7 +129,7 @@ A gameplay extension for **The Lives** (众生游). The release includes the ori
 
 - **120 FPS unlock** — vSync off, frame cap at 120, plus a call-site-verified bypass of the system's dynamic frame-rate sleep (MIUI `doDynamicFps` in `libmigui`) so the OS does not throttle back to 60. If the signature check fails, it backs off and leaves the system library untouched.
 - **Native cloud social layer** — idle NPCs chat with each other or approach an idle player. Accepting their offer starts a conversation. Automatic gifts are disabled.
-- **AI dialogue** — works with any **OpenAI-compatible** endpoint: local llama.cpp / Ollama / vLLM, or a cloud service. Default base `http://127.0.0.1:8081/v1`, default model `qwen4-35b`. The **default API key is an empty string** — set your own in the in-game settings panel on first use.
+- **AI dialogue** — works with any **OpenAI-compatible** endpoint: local llama.cpp / Ollama / vLLM, or a cloud service. Default base `http://127.0.0.1:8081/v1`, default model `qwen4-35b-a3b`. The **default API key is an empty string** — set your own in the in-game settings panel on first use.
 - **Cross-scene companionship & invitations** — talk and sit together nearby, with mirroring for reading, play, watching TV, or meals.
 - **Gift preferences and schedules** — confirmed transfers unlock a record in the NPC profile, and repeated gifts earn less favor on the same day. The phone shows school and free periods and reserves return time for invitations. Piano listeners yield to work, school, sleep, and meals.
 - **Emergent affinity** — first impressions, friendship and crushes are directional and saved per life. Get to know someone to discover what they value, or ask a friend about relationships that have actually formed in Zhongsheng City.
@@ -118,6 +142,7 @@ A gameplay extension for **The Lives** (众生游). The release includes the ori
 
 ```sh
 adb push dist/ZhongShengMod.dll   /data/local/tmp/zs_mod_cs.dll
+adb push dist/ZhongShengWorldEvents.dll /data/local/tmp/zs_world_events.dll
 adb push scripts/patch.js        /data/adb/zhongsheng/patch.js
 adb push scripts/launch.sh       /data/adb/zhongsheng/launch.sh
 su -c "sh /data/adb/zhongsheng/launch.sh"
@@ -144,7 +169,7 @@ The two scripts do exactly two things: load the mod into the Mono runtime and un
 
 ### Build from source
 
-`src/ZhongShengMod.cs` is complete, compilable source (Mono / Unity, referencing the game assemblies plus `LitJson` and `UnityEngine`). Compile it against your own game assemblies to produce `ZhongShengMod.dll`; build output is not versioned — only the single DLL under `dist/` is published.
+`src/ZhongShengMod.cs` is complete, compilable source (Mono / Unity, referencing the game assemblies plus `LitJson` and `UnityEngine`). Compile it against your own game assemblies to produce `ZhongShengMod.dll`; the optional furniture and world event extensions build independently. The event plugin creates a starter pack of ten rules under `files/ModEvents`. The local AI preset probes USB first, then the configured private LAN endpoint.
 
 ### License
 

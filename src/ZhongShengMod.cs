@@ -22,9 +22,60 @@ using NativeTask = Role.Action.TaskAction;
 
 namespace ZhongShengMod
 {
+    // Optional plugin ABI. Unity and save access stay on the game thread.
+    public static class WorldLink
+    {
+        internal static Func<string, global::Npc, string> Command;
+        internal static bool Offer, Busy;
+        internal static string Dispatch(string name, global::Npc target = null)
+        {
+            try { return Command == null ? "未加载世界事件插件" : Command(name, target); }
+            catch (Exception e) { Debug.LogWarning("[ZSM] 事件插件 " + e); return "事件未执行 · " + e.Message; }
+        }
+
+        public static object Exchange(string op, global::Character a, global::Character b, object data)
+        {
+            var npc = a as global::Npc;
+            switch (op)
+            {
+                case "bind": Command = (Func<string, global::Npc, string>)data; Offer = false; return 1;
+                case "offer": Offer = (bool)data; return null;
+                case "busy": return Busy || global::GameWorldManager.instance.isGamePaused || global::GameWorldManager.instance.gameAsideCount > 0 || global::GameWorld.System.player_changeSceneLock;
+                case "now": return SocialSchedule.Now;
+                case "ledger":
+                    var root = SocialSidecar.Current();
+                    return root == null ? null : SocialSidecar.Section(root, "worldRules");
+                case "dirty": SocialSidecar.Changed(); return null;
+                case "awake": return !WorldEventBus.Sleeping(a);
+                case "eligible": return RomanceBook.Eligible(global::GameWorld.Player,npc);
+                case "idle": return NpcSocial.IsNpcAvailableForSocial(npc) && !SocialOccupancy.HoldsLeisure(npc)
+                    && SocialSchedule.GetSocialFreeWindow(npc).MinutesLeft >= 2 && !SocialSchedule.HasMandatoryDuty(npc);
+                case "window": return SocialSchedule.GetSocialFreeWindow(a).Kind.ToString();
+                case "claim": return SocialOccupancy.Acquire(npc, SocialPriority.Ambient, Time.unscaledTime + 28f);
+                case "owns": return SocialOccupancy.Owns(npc, (int)data) && NpcSocial.IsNpcAvailableForSocial(npc);
+                case "release": SocialOccupancy.Release(npc, (int)data); return null;
+                case "rival": return Rivalries.IsRival(global::GameWorld.Player, npc, Rivalries.Target(npc));
+                case "heart": return AffinityGraph.Affection(a,b);
+                case "crush": return AffinityGraph.Affection(a,b) >= AffinityGraph.HeartNotice;
+                case "hostility": return Math.Max(0,-AffinityGraph.Warmth(a,b));
+                case "mood": return Moodlets.Active(a, 0, 8).Any(x => x.Source == (string)data || x.Kind == (string)data);
+                case "effect":
+                    var row = (object[])data;
+                    float friendship = (float)row[0];
+                    if (friendship != 0) a.Info.Interpersonal.addFavorValue(b, Mathf.Clamp(friendship,-.2f,.2f), mutually:false, notify:false);
+                    int warmth = -(int)row[2], heart = (int)row[1];
+                    if (warmth != 0 || heart != 0) AffinityGraph.Adjust(a,b,warmth,heart);
+                    Moodlets.Add(a,b,(string)row[3],(string)row[4],(int)row[5],(int)row[6],"witness");
+                    return true;
+                default: throw new ArgumentException("未知世界事件操作");
+            }
+        }
+    }
+
+
     public static class Loader
     {
-        public const string Version = "v0.1.4-alpha";
+        public const string Version = "v0.1.6-alpha";
         private static ModHost _host;
         internal static global::Npc ActiveCompanion;
 
@@ -122,7 +173,7 @@ namespace ZhongShengMod
         private const float FpsSampleSeconds = 0.5f;
         private const float DeleteConfirmationSeconds = 3f;
         private static readonly Color DeleteConfirmationColor = new Color(1f, 0.35f, 0.35f);
-        private static readonly string[] Tabs = { "角色属性", "NPC 关系", "时间控制", "事件触发", "存档", "场景传送", "涌现社交调试" };
+        private static readonly string[] Tabs = { "角色属性", "NPC 关系", "时间控制", "事件触发", "存档", "场景传送", "涌现社交调试", "世界事件\n引擎调试" };
         private static readonly FieldInfo ScenePress = typeof(global::TouchEventManager)
             .GetField("m_isMouseDown", BindingFlags.Instance | BindingFlags.NonPublic);
         private static readonly FieldInfo SceneHold = typeof(global::TouchEventManager)
@@ -432,6 +483,7 @@ namespace ZhongShengMod
             string saveNotice = _saves.Tick();
             if (saveNotice != null) Say("[存档] " + saveNotice);
             bool socialUiBusy = _open || _phoneOpen || _dialogue != null || _aiSettingsOpen || _aiDiagnostic != null || _inputCommit != null;
+            WorldLink.Busy = socialUiBusy || _saves.Busy || _saves.ExitNotice != null;
             if (!_saves.Busy && _saves.ExitNotice == null)
             {
                 _companions.Tick(this, socialUiBusy);
@@ -479,6 +531,8 @@ namespace ZhongShengMod
             if (_phoneOpen) return true;
             if (FadingCloudContains(point)) return true;
             if (_open) return PanelRect().Contains(point);
+            if (WorldLink.Offer)
+                for (int i = 0; i < 3; i++) if (EventCloud(i).Contains(point)) return true;
             return PhoneEntriesContain(point);
         }
 
@@ -772,7 +826,8 @@ namespace ZhongShengMod
             else
             {
                 DrawPhoneEntries();
-                DrawProactiveOffer();
+                if (WorldLink.Offer) DrawEventClouds();
+                else DrawProactiveOffer();
                 if (_socialNotice && _msgT > 0f)
                 {
                     Rect notice = new Rect(24f, Screen.height - 114f, Mathf.Min(1200f, Screen.width - 48f), 50f);
@@ -1053,6 +1108,33 @@ namespace ZhongShengMod
             rect = new Rect(Mathf.Clamp(head.x + 44f * u, 10f, Screen.width - width - 10f),
                 Mathf.Clamp(head.y + 10f * u, Screen.height * .18f, Screen.height * .78f - height), width, height);
             return true;
+        }
+
+        private static readonly string[] EventChoices = { "围观吃瓜", "上前解围", "顺势搭话" };
+        private static Rect EventCloud(int index)
+        {
+            Camera camera = Camera.main;
+            var player = global::GameWorld.Player;
+            if (player == null || camera == null) return default(Rect);
+            Vector2 head = ProjectHead(camera, player.transform, new Vector2(Screen.width / 2, Screen.height / 2));
+            float u = PhoneUnit(), w = Mathf.Min(Screen.width * .22f, 184f * u), h = 88f * u;
+            float left = Mathf.Clamp(head.x - 1.6f*w, Screen.width * .11f, Screen.width - 3.2f*w - 8f);
+            // Upstairs, the native speech bubble already occupies the strip over the actors.
+            float top = head.y - h * 3.85f;
+            if (top < Screen.height * .18f) top = head.y + h * 2.35f;
+            top = Mathf.Clamp(top, Screen.height * .18f, Screen.height * .78f - 1.4f*h);
+            return new Rect(left + index*1.1f*w, top + (index == 1 ? 0 : h*.38f), w, h);
+        }
+
+        private void DrawEventClouds()
+        {
+            EnsureComicStyles();
+            for (int i = 0; i < 3; i++)
+            {
+                Rect rect = EventCloud(i);
+                DrawCloud(rect, new CloudControl { Label = EventChoices[i], Highlight = i == 1, FontScale = .93f }, 1f);
+                if (Clicked(rect)) { Say(WorldLink.Dispatch("choose" + i)); break; }
+            }
         }
 
         private void DrawProactiveOffer()
@@ -2046,6 +2128,7 @@ namespace ZhongShengMod
                 {
                     AffinityGraph.Conversation(session.Player, session.Npc, turn.Favor, topic == null ? 0 : topic.Attitude,
                         topic == null ? null : topic.Title, topic == ColdTopic || topic == ContraryTopic);
+                    if (topic == ContraryTopic || topic == ColdTopic) WorldLink.Dispatch("hostile", session.Npc);
                 }
                 catch (Exception e) { Debug.LogWarning("[ZSM] [涌现社交] 对话结算 " + e.GetType().Name); }
             }
@@ -3602,7 +3685,7 @@ namespace ZhongShengMod
             Rect panel = AiSettingsRect();
             ComicCard(panel, ComicPaper, true);
             float unit = SocialUnit;
-            float pad = 19f * unit, gap = 8f * unit, row = Mathf.Min(55f * unit, (panel.height - 2 * pad - 7 * gap) / 9f);
+            float pad = 19f * unit, gap = 8f * unit, row = Mathf.Min(55f * unit, (panel.height - 2 * pad - 9 * gap) / 11f);
             float x = panel.x + pad, width = panel.width - pad * 2;
             float y = panel.y + pad, right = panel.xMax - pad;
             float close = 116f * SocialUnit;
@@ -3617,14 +3700,27 @@ namespace ZhongShengMod
 
             AiSettings settings = _dialogueAI.Settings;
             y += row + gap;
-            if (ComicButton(new Rect(x, y, width, row), "接口地址　" + settings.BaseUrl, answer: true))
+            if (ComicButton(new Rect(x, y, width, row), "一键切换本地 Qwen4-35B-A3B · 128K", selected: settings.LocalMode))
+                SaveAiSettings(settings.LocalPreset());
+            y += row + gap;
+            float split = (width - gap) * .5f;
+            if (ComicButton(new Rect(x, y, split, row), "USB " + settings.LocalUsbUrl, answer: true))
+                EditAiSetting(4, "USB 回环地址", settings.LocalUsbUrl, NativeEditDialog.Text);
+            if (ComicButton(new Rect(x + split + gap, y, split, row), "电脑局域网 IP " +
+                settings.LanDisplay, answer: true))
+                EditAiSetting(5, "电脑局域网 IP 或完整 URL", settings.LocalLanUrl, NativeEditDialog.Text);
+            y += row + gap;
+            if (ComicButton(new Rect(x, y, width, row), (settings.LocalMode ? "双路由 · 点此改为自定义　" : "接口地址　") + settings.BaseUrl, answer: true))
                 EditAiSetting(0, "接口地址（Base URL）", settings.BaseUrl, NativeEditDialog.Text);
             y += row + gap;
             if (ComicButton(new Rect(x, y, width, row), "模型　" + settings.Model, answer: true))
                 EditAiSetting(1, "模型名称", settings.Model, NativeEditDialog.Text);
             y += row + gap;
             if (ComicButton(new Rect(x, y, width, row), "API Key　" + (settings.Key.Length == 0 ? "未填写" : "已配置"), answer: true))
-                EditAiSetting(2, "API Key", settings.Key, NativeEditDialog.Password);
+                {
+                    if (settings.LocalMode) _aiSettingsNotice = "本地模式不发送密钥，请先设置自定义地址";
+                    else EditAiSetting(2, "API Key", settings.Key, NativeEditDialog.Password);
+                }
             y += row + gap;
             if (ComicButton(new Rect(x, y, width, row), "单次超时　" + settings.Timeout + " ms", answer: true))
                 EditAiSetting(3, "请求超时（毫秒）", settings.Timeout.ToString(CultureInfo.InvariantCulture), NativeEditDialog.Number);
@@ -3634,9 +3730,9 @@ namespace ZhongShengMod
                 ToggleDialogueAI();
             if (ComicButton(new Rect(x + half + gap, y, half, row),
                 "无视拒聊限制　" + (settings.IgnoreRefusals ? "开" : "关"), selected: settings.IgnoreRefusals))
-                SaveAiSettings(new AiSettings(settings.BaseUrl, settings.Key, settings.Model, settings.Timeout, !settings.IgnoreRefusals));
+                SaveAiSettings(new AiSettings(settings.BaseUrl, settings.Key, settings.Model, settings.Timeout, !settings.IgnoreRefusals, settings.LocalUsbUrl, settings.LocalLanUrl, settings.LocalMode));
             y += row + gap;
-            if (ComicButton(new Rect(x, y, half * 0.72f, row), "测试连通", selected: true))
+            if (ComicButton(new Rect(x, y, half * 0.72f, row), settings.LocalMode ? "测试本地模型连通" : "测试连通", selected: true))
             {
                 _aiSettingsNotice = null;
                 _dialogueAI.TestNow();
@@ -3667,8 +3763,10 @@ namespace ZhongShengMod
                 }
                 try
                 {
-                    SaveAiSettings(new AiSettings(field == 0 ? value : current.BaseUrl, field == 2 ? value : current.Key,
-                        field == 1 ? value : current.Model, timeout, current.IgnoreRefusals));
+                    SaveAiSettings(new AiSettings(field == 0 ? value : current.BaseUrl, field == 2 ? value : field == 0 && value.Trim().TrimEnd('/') != current.BaseUrl ? "" : current.Key,
+                        field == 1 ? value : current.Model, timeout, current.IgnoreRefusals,
+                        field == 4 ? value : current.LocalUsbUrl, field == 5 ? value : current.LocalLanUrl,
+                        field != 0 && field != 2 && current.LocalMode));
                 }
                 catch (Exception e) { _aiSettingsNotice = e is ArgumentException ? e.Message : "保存失败 · " + e.GetType().Name; }
             });
@@ -3715,7 +3813,7 @@ namespace ZhongShengMod
                 GUI.color = (_tab == i) ? new Color(0.10f, 0.42f, 0.62f, 0.98f) : new Color(0.18f, 0.18f, 0.18f, 0.96f);
                 GUI.DrawTexture(tr, Texture2D.whiteTexture);
                 GUI.color = Color.white;
-                GUI.Label(tr, Tabs[i], _bt);
+                GUI.Label(tr, Tabs[i], i >= 6 ? _btS : _bt);
                 GUI.color = old;
                 if (Clicked(tr))
                 {
@@ -3731,7 +3829,8 @@ namespace ZhongShengMod
             else if (_tab == 3) TabEvent(px, cy, pw, ph);
             else if (_tab == 4) TabSave(px, cy, pw, ph);
             else if (_tab == 5) TabTeleport(px, cy, pw, ph);
-            else TabAffinity(px, cy, pw);
+            else if (_tab == 6) TabAffinity(px, cy, pw);
+            else TabWorldRules(px, cy, pw);
 
             if (_msgT > 0f)
             {
@@ -3776,6 +3875,23 @@ namespace ZhongShengMod
         {
             float cell = (width - 20f) / 3f;
             return new Rect(x + column * (cell + 10f), y + row * 82f, cell, 69f);
+        }
+
+        private string _worldReport = "世界事件引擎调试 · 模拟时请选有多名空闲角色的场景";
+        private void TabWorldRules(float px, float y, float pw)
+        {
+            float w = (pw - 64f) * .5f;
+            string command = null;
+            if (BtnS(new Rect(px+24,y,w,72), "热重载 ModEvents JSON")) command = "reload";
+            if (BtnS(new Rect(px+40+w,y,w,72), "查看已加载事件规则")) command = "list";
+            if (BtnS(new Rect(px+24,y+86,w,72), "模拟 Stage 2 公开互动吃瓜")) command = "stage2";
+            if (BtnS(new Rect(px+40+w,y+86,w,72), "模拟 Stage 3 NPC 冲突/互助")) command = "stage3";
+            if (command != null)
+            {
+                _worldReport = WorldLink.Dispatch(command);
+                if (_worldReport.StartsWith("已开始")) { _open = false; WorldLink.Busy = false; Say(_worldReport); }
+            }
+            GUI.Label(new Rect(px+25,y+174,pw-60,420),_worldReport,_lb);
         }
 
         private void TabAffinity(float px, float y, float pw)
@@ -5386,7 +5502,7 @@ namespace ZhongShengMod
             SocialSidecar.Changed();
         }
 
-        internal static SocialMoodlet[] Active(global::Character actor, int subject = 0)
+        internal static SocialMoodlet[] Active(global::Character actor, int subject = 0, int limit = 3)
         {
             if (actor == null) return new SocialMoodlet[0];
             JsonData entries = ForActor(SocialSidecar.Current(), actor.cId, false);
@@ -5406,7 +5522,7 @@ namespace ZhongShengMod
                     Start = start, Until = until, Modifier = SocialSidecar.Int(row, "modifier")
                 });
             }
-            return active.OrderByDescending(row => row.Start).ThenByDescending(row => Math.Abs(row.Modifier)).Take(3).ToArray();
+            return active.OrderByDescending(row => row.Start).ThenByDescending(row => Math.Abs(row.Modifier)).Take(limit).ToArray();
         }
 
         internal static float FeelingFraction(global::Character actor)
@@ -5524,8 +5640,12 @@ namespace ZhongShengMod
 
         internal static string Confess(global::Player player, global::Npc npc, int index)
         {
-            if (!CanConfess(player, npc) || index < 0 || index >= Keepsakes.Length)
+            if (index < 0 || index >= Keepsakes.Length) return "这件事，等我们准备好了再说吧。";
+            if (!CanConfess(player, npc))
+            {
+                WorldLink.Dispatch("reject", npc);
                 return "这件事，等我们准备好了再说吧。";
+            }
             JsonData ledger = Ledger(true);
             if (ledger == null) return "现在没法把这一天记下来。";
             global::GameTime time = global::GameWorld.Time;
@@ -5540,6 +5660,7 @@ namespace ZhongShengMod
             Moodlets.Add(player, npc, "confession", "送出的" + Keepsakes[index] + "被认真收下了", 15, 360);
             Moodlets.Add(npc, player, "confession", "把你送的" + Keepsakes[index] + "好好收起来了", 15, 360);
             SaveRelationship("成为恋人", npc);
+            WorldLink.Dispatch("confess", npc);
             return "我收好了。其实，我也想跟你一直好好相处。";
         }
 
@@ -5656,6 +5777,7 @@ namespace ZhongShengMod
                 Moodlets.Add(npc, player, "rival", "看到你在" + name + "面前展示" + title, -5, 120);
                 return "这手" + title + "是挺厉害。等着，我也有拿手的。";
             }
+            WorldLink.Dispatch("hostile", npc);
             AffinityGraph.Adjust(npc, player, -15, 0);
             AffinityGraph.Adjust(player, npc, -10, 0);
             npc.Info.Interpersonal.addFavorValue(player, -.09f);
@@ -5892,7 +6014,7 @@ namespace ZhongShengMod
             return true;
         }
 
-        private static bool Sleeping(global::Character actor)
+        internal static bool Sleeping(global::Character actor)
         {
             var action = actor.actController == null ? null : actor.actController.currentAct;
             var npc = actor as global::Npc;
@@ -7028,6 +7150,7 @@ namespace ZhongShengMod
             gifts[npcKey] = record;
             SocialSidecar.Changed();
             AffinityGraph.OnGift(player, npc, favor);
+            WorldLink.Dispatch("gift", npc);
             try { SocialSidecar.Flush(); }
             catch (Exception e)
             {
@@ -7125,9 +7248,32 @@ namespace ZhongShengMod
 
     internal sealed class AiSettings
     {
-        private const string DefaultBase = "http://127.0.0.1:8081/v1";
-        internal const string DefaultModel = "qwen4-35b";
-        internal const int DefaultTimeout = 5000;
+        internal const string DefaultBase = "http://127.0.0.1:8081/v1";
+        internal const string DefaultModel = "qwen4-35b-a3b";
+        internal const int DefaultTimeout = 30000;
+        internal readonly string LocalUsbUrl, LocalLanUrl, LanDisplay;
+        internal readonly bool LocalMode;
+        internal AiSettings LocalPreset()
+        {
+            return new AiSettings(LocalUsbUrl, "", DefaultModel, DefaultTimeout, IgnoreRefusals, LocalUsbUrl, LocalLanUrl, true);
+        }
+
+        private static string LocalAddress(string raw, bool usb)
+        {
+            string value = (raw ?? "").Trim().TrimEnd('/');
+            if (!usb && value.Length == 0) return "";
+            IPAddress ip;
+            if (IPAddress.TryParse(value, out ip)) value = "http://" + ip + ":8081/v1";
+            Uri uri;
+            if (!Uri.TryCreate(value, UriKind.Absolute, out uri) || uri.Scheme != "http" ||
+                uri.UserInfo.Length + uri.Fragment.Length + uri.Query.Length != 0 ||
+                !IPAddress.TryParse(uri.Host, out ip) || ip.AddressFamily != AddressFamily.InterNetwork)
+                throw new ArgumentException("请输入 IPv4 或完整的本地 HTTP 地址");
+            byte[] a = ip.GetAddressBytes();
+            if (usb ? a[0] != 127 : !(a[0] == 10 || a[0] == 192 && a[1] == 168 || a[0] == 172 && a[1] >= 16 && a[1] <= 31))
+                throw new ArgumentException(usb ? "USB 需要回环地址" : "请输入电脑的局域网 IPv4");
+            return uri.GetLeftPart(UriPartial.Authority) + (uri.AbsolutePath == "/" ? "/v1" : uri.AbsolutePath.TrimEnd('/'));
+        }
         internal readonly string BaseUrl, Key, Model;
         internal readonly int Timeout;
         internal readonly bool IgnoreRefusals;
@@ -7139,17 +7285,22 @@ namespace ZhongShengMod
 
         private static string SettingsPath { get { return Path.Combine(ModJsonFiles.Root, "ai_config.json"); } }
 
-        internal AiSettings(string baseUrl, string key, string model, int timeout, bool ignoreRefusals)
+        internal AiSettings(string baseUrl, string key, string model, int timeout, bool ignoreRefusals,
+            string usb = DefaultBase, string lan = "", bool local = false)
         {
             Uri endpoint;
-            baseUrl = (baseUrl ?? "").Trim();
+            LocalUsbUrl = LocalAddress(usb, true);
+            LocalLanUrl = LocalAddress(lan, false);
+            LanDisplay = LocalLanUrl.Length == 0 ? "未设置" : new Uri(LocalLanUrl).Host;
+            LocalMode = local;
+            baseUrl = local ? LocalUsbUrl : (baseUrl ?? "").Trim();
             if (baseUrl.Length > 2048 || !Uri.TryCreate(baseUrl, UriKind.Absolute, out endpoint) ||
                 (endpoint.Scheme != Uri.UriSchemeHttp && endpoint.Scheme != Uri.UriSchemeHttps) ||
                 endpoint.Host.Length == 0 || endpoint.UserInfo.Length != 0 || endpoint.Query.Length != 0 || endpoint.Fragment.Length != 0)
                 throw new ArgumentException("请输入 HTTP(S) Base URL，地址中不要带密钥或查询参数");
             string path = endpoint.AbsolutePath.TrimEnd('/');
             BaseUrl = endpoint.GetLeftPart(UriPartial.Authority) + (path.Length == 0 ? "/v1" : path);
-            Key = (key ?? "").Trim();
+            Key = local ? "" : (key ?? "").Trim();
             Model = (model ?? "").Trim();
             if (Model.Length == 0 || Model.Length > 256) throw new ArgumentException("模型名称需为 1 至 256 字");
             if (Key.Length > 4096 || Key.IndexOfAny(new[] { '\r', '\n' }) >= 0) throw new ArgumentException("API Key 格式无效");
@@ -7167,14 +7318,21 @@ namespace ZhongShengMod
                 JsonData data = ModJsonFiles.Read(SettingsPath, 16384);
                 JsonData timeout = ModJsonFiles.Get(data, "timeoutMs");
                 JsonData ignore = ModJsonFiles.Get(data, "ignoreRefusals");
-                return new AiSettings(ModJsonFiles.String(data, "baseUrl", DefaultBase), ModJsonFiles.String(data, "apiKey"),
+                string url = ModJsonFiles.String(data, "baseUrl", DefaultBase);
+                JsonData local = ModJsonFiles.Get(data, "localMode");
+                if (local == null && url.TrimEnd('/') == DefaultBase && ModJsonFiles.String(data, "apiKey") == "" &&
+                    ModJsonFiles.String(data, "model", "qwen4-35b") == "qwen4-35b")
+                    return new AiSettings(DefaultBase, "", DefaultModel, DefaultTimeout, ignore != null && ignore.IsBoolean && (bool)ignore,
+                        ModJsonFiles.String(data, "LocalUsbUrl", DefaultBase), ModJsonFiles.String(data, "LocalLanUrl"), true);
+                return new AiSettings(url, ModJsonFiles.String(data, "apiKey"),
                     ModJsonFiles.String(data, "model", DefaultModel), timeout != null && timeout.IsInt ? (int)timeout : DefaultTimeout,
-                    ignore != null && ignore.IsBoolean && (bool)ignore);
+                    ignore != null && ignore.IsBoolean && (bool)ignore, ModJsonFiles.String(data, "LocalUsbUrl", DefaultBase),
+                    ModJsonFiles.String(data, "LocalLanUrl"), local != null && local.IsBoolean && (bool)local);
             }
             catch (Exception e)
             {
                 Debug.LogWarning("[ZSM] [AI设置] 读取失败 " + e.GetType().Name);
-                return new AiSettings(DefaultBase, "", DefaultModel, DefaultTimeout, false);
+                return new AiSettings(DefaultBase, "", DefaultModel, DefaultTimeout, false, local: true);
             }
         }
 
@@ -7183,7 +7341,8 @@ namespace ZhongShengMod
             ModJsonFiles.Write(SettingsPath, new Dictionary<string, object>
             {
                 { "baseUrl", BaseUrl }, { "apiKey", Key }, { "model", Model }, { "timeoutMs", Timeout },
-                { "ignoreRefusals", IgnoreRefusals }
+                { "ignoreRefusals", IgnoreRefusals }, { "localMode", LocalMode },
+                { "LocalUsbUrl", LocalUsbUrl }, { "LocalLanUrl", LocalLanUrl }
             });
         }
     }
@@ -7775,7 +7934,7 @@ namespace ZhongShengMod
                 ProbeError = result.Error;
                 ProbePending = false;
                 if (result.Retry != null) Debug.Log("[ZSM] [对话AI] 探活 300ms 后重试\n" + result.Retry);
-                string fingerprint = result.Error ?? "online " + result.Model;
+                string fingerprint = result.Error ?? result.Status.Split('(')[0] + result.Model;
                 if (_loggedProbe != fingerprint)
                 {
                     _loggedProbe = fingerprint;
@@ -7794,16 +7953,65 @@ namespace ZhongShengMod
             }
         }
 
+        // Probe immediately before POST too. A cable may disappear between polls.
+        private static Uri Route(AiSettings settings, out string label, out string payload)
+        {
+            payload = null;
+            label = "";
+            if (!settings.LocalMode) return settings.Models;
+            label = "[USB] ";
+            try
+            {
+                HttpWebRequest check = CreateConnection(settings.Models, settings, 800);
+                var timer = System.Diagnostics.Stopwatch.StartNew();
+                using (var deadline = new Timer(Abort, check, 800, Timeout.Infinite))
+                using (var response = (HttpWebResponse)check.GetResponse())
+                using (var stream = response.GetResponseStream())
+                using (var buffer = new MemoryStream())
+                {
+                    byte[] block = new byte[4096];
+                    int n;
+                    while ((n = stream.Read(block, 0, block.Length)) != 0)
+                    {
+                        if (timer.ElapsedMilliseconds > 800 || buffer.Length + n > MaxResponseBytes)
+                            throw new IOException("USB 模型列表超时或过长");
+                        buffer.Write(block, 0, n);
+                    }
+                    string raw = Encoding.UTF8.GetString(buffer.ToArray());
+                    var data = ModJsonFiles.Get(ReadJsonObject(raw), "data");
+                    if (data == null || !data.IsArray || data.Count == 0) throw new FormatException("USB 模型列表为空");
+                    var available = new List<string>();
+                    for (int i=0;i<data.Count;i++) available.Add(ModJsonFiles.String(data[i],"id"));
+                    if (FindModel(settings,available)==null) throw new FormatException("USB 未加载目标模型");
+                    payload = raw;
+                }
+                return settings.Models;
+            }
+            catch (Exception e)
+            {
+                var web = e as WebException;
+                if (web != null && web.Response != null) web.Response.Close();
+                if (settings.LocalLanUrl.Length == 0) throw;
+                label = "[LAN Wi-Fi] ";
+                return new Uri(settings.LocalLanUrl + "/models");
+            }
+        }
+
         private void Probe(object state)
         {
             var settings = (AiSettings)state;
             var result = new ProbeResult { Settings = settings, Model = settings.Model };
+            string route = "";
             var clock = System.Diagnostics.Stopwatch.StartNew();
             try
             {
                 string payload;
                 int timeout = settings.Models.Scheme == Uri.UriSchemeHttps ? HttpsProbeTimeout : ProbeTimeout;
-                lock (_networkGate) payload = SendWithRetry(settings.Models, settings, null, timeout, null, out result.Retry, out result.Error);
+                lock (_networkGate)
+                {
+                    Uri modelsUri = Route(settings, out route, out payload);
+                    if (payload == null) payload = SendWithRetry(modelsUri, settings, null, timeout, null, out result.Retry, out result.Error);
+                }
                 if (payload == null)
                 {
                     result.Status = "离线\n" + result.Error;
@@ -7818,6 +8026,7 @@ namespace ZhongShengMod
                     if (id.Length != 0 && !ids.Contains(id)) ids.Add(id);
                 }
                 string selected = FindModel(settings, ids);
+                if (settings.LocalMode && selected == null) throw new FormatException("本地未加载 " + settings.Model);
                 result.Online = true;
                 result.Model = selected ?? settings.Model;
                 result.Status = "在线 (" + clock.ElapsedMilliseconds + "ms)" +
@@ -7828,7 +8037,7 @@ namespace ZhongShengMod
                 result.Error = DescribeError(e, settings);
                 result.Status = "离线\n" + result.Error;
             }
-            finally { _probes.Enqueue(result); }
+            finally { result.Status = route + result.Status; _probes.Enqueue(result); }
         }
 
         internal static string FindModel(AiSettings settings, IList<string> ids)
@@ -7948,10 +8157,14 @@ namespace ZhongShengMod
                 if (request.Abandoned || request.Cancellation.IsCancellationRequested) return;
                 byte[] body = Encoding.UTF8.GetBytes(BuildRequest(request));
                 lock (_networkGate)
-                    SendWithRetry(request.Settings.Completions, request.Settings, body, request.Settings.Timeout,
+                {
+                    string label, ignored;
+                    Uri route = Route(request.Settings, out label, out ignored);
+                    SendWithRetry(new Uri(route, "chat/completions"), request.Settings, body, request.Settings.Timeout,
                         request, out retry, out reason,
                         accept: payload => turn = ParseTurn(payload, request.Context, request.Text != null),
                         repairBody: () => Encoding.UTF8.GetBytes(BuildRequest(request, repair: true)));
+                }
             }
             catch (Exception e) { reason = DescribeError(e, request.Settings); }
             finally
@@ -8050,7 +8263,7 @@ namespace ZhongShengMod
             connection.AllowAutoRedirect = false;
             connection.KeepAlive = false;
             connection.Proxy = null;
-            if (settings.Key.Length != 0) connection.Headers[HttpRequestHeader.Authorization] = "Bearer " + settings.Key;
+            if (!settings.LocalMode && settings.Key.Length != 0) connection.Headers[HttpRequestHeader.Authorization] = "Bearer " + settings.Key;
             return connection;
         }
 
@@ -8230,7 +8443,7 @@ namespace ZhongShengMod
                 { "max_tokens", (repair ? (free ? 320 : 640) : (free ? 192 : 420)) +
                     (context.Affinity.WantsPlayerPortrait || context.Affinity.WantsNpcPortrait ? 144 : 0) }
             };
-            if (request.Settings.Completions.IsLoopback && request.Model.StartsWith("qwen", StringComparison.OrdinalIgnoreCase))
+            if ((request.Settings.LocalMode || request.Settings.Completions.IsLoopback) && request.Model.StartsWith("qwen", StringComparison.OrdinalIgnoreCase))
             {
                 body.Add("temperature", 0.62);
                 body.Add("chat_template_kwargs", new Dictionary<string, bool> { { "enable_thinking", false } });
