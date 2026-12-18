@@ -1,4 +1,4 @@
-# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.6-alpha
+# 众生游 MOD · ZhongShengMod / The Lives Mod — v0.1.7-alpha
 
 > 纯原创玩法扩展，以托管 DLL 形式在玩家**自有的合法本地环境**（游戏 v1.1.26）中加载。
 > An original gameplay extension loaded as a managed DLL into the player's **own legally obtained local copy** of the game (v1.1.26).
@@ -66,6 +66,25 @@ su -c "sh /data/adb/zhongsheng/launch.sh"
 - `outcomes.lines` 为双方交替说出的 2–6 句话，每句最多 42 字。`friendship`、`heart`、`hostility` 向双方结算，心动仍受原有资格限制。`moodlet` 是印记内容，`mood` 为修正量，`minutes` 为持续时间。A 的 `outcomes.unlock` 写 B 的 ID，B 的 `conditions.requires` 写 A 的 ID，完成 A 后本人生解锁 B。
 - 公开送礼、信物和敌对行动由主插件发出通知，附近至多两名清醒目击者离线回应。NPC 自主事件使用规则包，附近玩家可以围观、解围或搭话。短期印记随社交存档保存，后续聊天可读取。事件演出本身不消耗模型请求。
 
+
+### 放学后，校门口等你
+
+在课间或放学后靠近有空的同学，有机会接到黑板报邀请。选画猫需要绘画两星，也可以写故事或婉拒。手机 → 待办约定显示地点与时间。约定开放 35 个游戏分钟，进入约定的校门场景就能见面。如果同学临时有事，会发消息改期。让对方白等会影响信任，对方可能找另一位同学合作。次日会收到后续消息。
+
+- 一次只追踪一条分支故事和一项当前约定。记录随人生和槽位隔离。近期经历保留 14 个游戏日，近期与长期记录分别最多保留 192、768 条，满后分批淘汰旧记录。
+- 玩家印记借用原生状态栏，点按查看描述与心情倾向。倒计时按游戏分钟计算，读档重建显示。升级前备份存档和伴生文件，社交记录写入第 4 版后，退回旧插件需同步恢复升级前的备份。
+- GM → 记忆与事件链调试可以触发故事、快进单个约定、模拟爽约、查看三层记忆和生成微剧情。操作会写入当前人生，建议用单独的测试槽。快进不改变游戏时钟。
+- 自动涌现默认使用离线规则。点选“自动涌现”切到本地优先，或手动请求生成。只使用已有本地连接，模型不可用或输出不合规时回退离线。生成时会把游戏内的关系、性格和经历发送到配置的本地端点。生成文件在 `files/ModEvents/emergent`，当前人生直接运行校验后的副本，其他人生不自动导入。
+
+#### 编写分支故事
+
+参考首次载入生成的 `files/ModEvents/chains/gate.json` 和 `pencil.json`。每个 UTF-8 文件一篇，至多 32 KiB，最多 64 篇。编辑后可用 GM 热重载，进行中的故事继续使用开场时的剧本。
+
+- 顶层填写 `version` 1、唯一 `id`、`title`、`trigger`、`cast`、`steps`。日常用 `daily`，角色顺序为 `initiator`（同伴）、`partner`（玩家）。校园用 `school`，另加 `rival`（替补）。临时生成用 `emergent`。
+- 入口为第一个节点。每个节点写 `stepId` 和 `line`。共 2–16 个节点，生成链限 2–3 个。所有节点必须从入口可达，禁止环路。
+- 选择节点提供 1–3 个 `choices`，每项写 `label`、`nextStepId`。可选检定为 `skill` 配 `stars`、`minFriendship`、`minWarmth`、`minHeart`、`memory`。至少留一个无条件选项。
+- 校园约定节点写 `promise` 为 `gate`，用 `kept` 和 `missed` 指向履约与失约分支。
+- 结局节点写 `result` 作为记忆标签，`note` 支持 `{player}`、`{npc}` 和 `{rival}`。整数效果为 `mood`（−15 至 15）、`friendship`（−20 至 20，单位 0.01）、`heart`（−8 至 8）和 `trust`（−3 至 3）。心动沿用年龄和身份限制。
 
 ### 钢琴扩展
 
